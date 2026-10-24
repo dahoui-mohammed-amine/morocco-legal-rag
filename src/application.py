@@ -1,25 +1,76 @@
 """Small local legal-evidence application. Evidence text is supplied/reviewed by its owner."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
+from datetime import date
 import json
 import os
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
+from types import MappingProxyType
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
-OFFICIAL_SOURCES = {
-    "https://www.sgg.gov.ma/", "https://adala.justice.gov.ma/",
-    "https://bdj.mmsp.gov.ma/Front/fr/Accueil.aspx", "https://www.chambredesrepresentants.ma/",
-    "https://www.chambredesconseillers.ma/", "https://www.finances.gov.ma/",
-    "https://www.data.gov.ma/", "https://www.bkam.ma/", "https://www.ammc.ma/",
-    "https://www.cndp.ma/", "https://portailjugements.justice.gov.ma/Home/",
-    "https://juriscassation.cspj.ma/", "https://www.mahakim.ma/", "https://www.cspj.ma/",
-    "https://www.courconstitutionnelle.ma/", "https://www.courdescomptes.ma/",
-    "https://www.greffe.courdecassation.ma/", "https://www.presidence-du-ministere-public.ma/",
-    "https://marjii.justice.gov.ma/", "https://www.ompic.ma/", "https://www.directinfo.ma/",
-    "https://www.ancfcc.gov.ma/", "https://guides.loc.gov/law-morocco",
-}
+
+EVIDENCE_CLASSES = (
+    "statute",
+    "judgment",
+    "bill",
+    "dataset",
+    "directory",
+    "administrative-record",
+    "business-record",
+    "case-tracking",
+    "research-guide",
+)
+
+CLAIM_KINDS = (
+    "supported",
+    "inference",
+    "recommendation",
+    "missing-fact",
+    "unsupported",
+)
+
+SOURCE_CLASSIFICATIONS = MappingProxyType({
+    "https://www.sgg.gov.ma/": frozenset({"statute"}),
+    "https://adala.justice.gov.ma/": frozenset({"statute", "administrative-record"}),
+    "https://bdj.mmsp.gov.ma/Front/fr/Accueil.aspx": frozenset({"statute", "administrative-record"}),
+    "https://www.chambredesrepresentants.ma/": frozenset({"bill", "administrative-record"}),
+    "https://www.chambredesconseillers.ma/": frozenset({"bill", "administrative-record"}),
+    "https://www.finances.gov.ma/": frozenset({"statute", "administrative-record"}),
+    "https://www.data.gov.ma/": frozenset({"dataset", "administrative-record"}),
+    "https://www.bkam.ma/": frozenset({"statute", "administrative-record"}),
+    "https://www.ammc.ma/": frozenset({"statute", "administrative-record"}),
+    "https://www.cndp.ma/": frozenset({"statute", "administrative-record"}),
+    "https://portailjugements.justice.gov.ma/Home/": frozenset({"judgment"}),
+    "https://juriscassation.cspj.ma/": frozenset({"judgment"}),
+    "https://www.mahakim.ma/": frozenset({"case-tracking"}),
+    "https://www.cspj.ma/": frozenset({"administrative-record"}),
+    "https://www.courconstitutionnelle.ma/": frozenset({"judgment"}),
+    "https://www.courdescomptes.ma/": frozenset({"judgment", "administrative-record"}),
+    "https://www.greffe.courdecassation.ma/": frozenset({"case-tracking"}),
+    "https://www.presidence-du-ministere-public.ma/": frozenset({"administrative-record", "dataset"}),
+    "https://marjii.justice.gov.ma/": frozenset({"directory"}),
+    "https://www.ompic.ma/": frozenset({"business-record"}),
+    "https://www.directinfo.ma/": frozenset({"business-record"}),
+    "https://www.ancfcc.gov.ma/": frozenset({"business-record"}),
+    "https://guides.loc.gov/law-morocco": frozenset({"research-guide"}),
+})
+
+OFFICIAL_SOURCES = frozenset(SOURCE_CLASSIFICATIONS)
+
+
+@dataclass(frozen=True)
+class Claim:
+    text: str
+    kind: str
+    match_terms: tuple[str, ...]
+    supporting_citations: tuple[str, ...] = ()
+    condition: str = ""
+
 
 @dataclass(frozen=True)
 class Evidence:
@@ -32,13 +83,27 @@ class Evidence:
     verified: bool
     language: str
     original: bool
-    claims: tuple[str, ...]
+    topics: tuple[str, ...]
+    claims: tuple[Claim, ...]
+    evidence_id: str = ""
     declared_currentness: str = ""
     is_translation: bool = False
     translation_of: str = ""
+    original_passage: str = ""
+    original_language: str = ""
     historical_from: str = ""
     historical_to: str = ""
-    affects_citation: str = ""
+    affects_evidence_id: str = ""
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    text: str
+    kind: str
+    supporting_citations: tuple[str, ...]
+    evidence_id: str
+    condition: str = ""
+
 
 @dataclass(frozen=True)
 class Answer:
@@ -46,126 +111,366 @@ class Answer:
     answer: str
     citations: tuple[Evidence, ...]
     warnings: tuple[str, ...] = ()
+    snapshot_id: str = ""
+    claim_results: tuple[ClaimResult, ...] = ()
+
 
 class Application:
     def __init__(self, store_path: Path, live_provider=None):
         self.path = Path(store_path)
         self.live_provider = live_provider
-        self._data = {"candidates": [], "collection": [], "coverage": [], "facts": {}, "notifications": []}
+        self._data = {"candidates": [], "collection": [], "coverage": []}
+        self._conversations = {}
         if self.path.exists():
-            self._data.update(json.loads(self.path.read_text(encoding="utf-8")))
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            for key in self._data:
+                value = loaded.get(key, [])
+                if not isinstance(value, list):
+                    raise ValueError(f"Invalid persisted {key} data")
+                self._data[key] = value
 
     def set_live_provider(self, provider):
         self.live_provider = provider
 
+    @classmethod
+    def _valid(cls, evidence):
+        try:
+            allowed_classes = SOURCE_CLASSIFICATIONS[evidence.source_url]
+            if evidence.evidence_class not in allowed_classes:
+                return False
+            if evidence.evidence_class not in EVIDENCE_CLASSES:
+                return False
+            if not all((evidence.verified, evidence.title.strip(), evidence.passage.strip(),
+                        evidence.citation.strip(), evidence.source_date.strip())):
+                return False
+            cls._parse_date(evidence.source_date)
+            if evidence.language not in {"ar", "fr"}:
+                return False
+            if not evidence.topics or any(not cls._words(topic) for topic in evidence.topics):
+                return False
+            if not evidence.claims or any(not cls._valid_claim(evidence, claim) for claim in evidence.claims):
+                return False
+            if bool(evidence.historical_from) != bool(evidence.historical_to):
+                return False
+            if evidence.historical_from:
+                start = cls._parse_date(evidence.historical_from)
+                end = cls._parse_date(evidence.historical_to, end_of_year=True)
+                if start > end:
+                    return False
+            if evidence.is_translation:
+                if evidence.original or not evidence.translation_of.strip() or not evidence.original_passage.strip():
+                    return False
+                if evidence.original_language not in {"ar", "fr"} or evidence.original_language == evidence.language:
+                    return False
+            elif not evidence.original or evidence.translation_of or evidence.original_passage or evidence.original_language:
+                return False
+            return True
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+
     @staticmethod
-    def _valid(evidence):
-        if evidence.source_url not in OFFICIAL_SOURCES:
+    def _valid_claim(evidence, claim):
+        if claim.kind not in CLAIM_KINDS or not claim.text.strip():
             return False
-        if not evidence.verified or not evidence.title or not evidence.passage or not evidence.citation or not evidence.source_date:
+        if not claim.match_terms or any(not Application._words(term) for term in claim.match_terms):
             return False
-        if evidence.evidence_class not in {"statute", "judgment", "bill", "dataset", "directory", "administrative-record", "business-record", "case-tracking", "research-guide"}:
+        if claim.kind in {"supported", "inference", "recommendation"}:
+            if claim.supporting_citations != (evidence.citation,):
+                return False
+        elif claim.supporting_citations:
             return False
-        if evidence.source_url == "https://guides.loc.gov/law-morocco" and evidence.evidence_class != "research-guide":
+        if claim.kind == "recommendation" and not claim.condition.strip():
+            return False
+        if claim.kind != "recommendation" and claim.condition:
             return False
         return True
 
     @staticmethod
-    def _decode(raw):
-        return Evidence(**{**raw, "claims": tuple(raw.get("claims", ()))})
+    def _decode_claim(raw):
+        return Claim(
+            text=raw["text"],
+            kind=raw["kind"],
+            match_terms=tuple(raw["match_terms"]),
+            supporting_citations=tuple(raw.get("supporting_citations", ())),
+            condition=raw.get("condition", ""),
+        )
+
+    @classmethod
+    def _decode(cls, raw):
+        values = dict(raw)
+        values["topics"] = tuple(values["topics"])
+        values["claims"] = tuple(cls._decode_claim(claim) for claim in values["claims"])
+        return Evidence(**values)
 
     @staticmethod
     def _encode(evidence):
         return asdict(evidence)
 
-    def _save(self):
+    def _persist(self, data):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary_path = Path(handle.name)
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, self.path)
+        except Exception:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            raise
+
+    def _commit(self, data):
+        self._persist(data)
+        self._data = data
 
     def submit_candidate(self, evidence):
-        if not self._valid(evidence):
-            raise ValueError("Candidate is outside the frozen inventory or lacks document verification/classification metadata")
-        self._data["candidates"].append(self._encode(evidence)); self._save()
+        candidate = replace(evidence, evidence_id=uuid4().hex)
+        if not self._valid(candidate):
+            raise ValueError("Candidate is outside the frozen inventory or has invalid evidence metadata")
+        if candidate.affects_evidence_id and candidate.affects_evidence_id not in {
+            item.evidence_id for item in self.collection()
+        }:
+            raise ValueError("Potential updates must identify an exact stored evidence item")
+        data = deepcopy(self._data)
+        data["candidates"].append(self._encode(candidate))
+        self._commit(data)
+        return candidate
 
     def candidates(self):
         return tuple(self._decode(item) for item in self._data["candidates"])
 
-    def approve_candidate(self, citation):
-        candidates = self._data["candidates"]
-        found = next((item for item in candidates if item["citation"] == citation), None)
-        if found is None: raise ValueError("No reviewed candidate has that citation")
-        self._data["collection"].append(found); candidates.remove(found); self._save()
+    def approve_candidate(self, evidence_id):
+        data = deepcopy(self._data)
+        found_index = next(
+            (index for index, item in enumerate(data["candidates"]) if item["evidence_id"] == evidence_id),
+            None,
+        )
+        if found_index is None:
+            raise ValueError("No reviewed candidate has that identity")
+        found = data["candidates"].pop(found_index)
+        data["collection"].append(found)
+        self._commit(data)
+        return self._decode(found)
 
     def collection(self):
         return tuple(self._decode(item) for item in self._data["collection"])
 
     def record_coverage_request(self, topic):
-        topic = topic.strip()
-        if topic and topic not in self._data["coverage"]:
-            self._data["coverage"].append(topic); self._save()
+        topic = " ".join(topic.split())
+        if not topic:
+            return
+        if len(topic) > 80:
+            raise ValueError("Coverage topic must be 80 characters or fewer")
+        if topic not in self._data["coverage"]:
+            data = deepcopy(self._data)
+            data["coverage"].append(topic)
+            self._commit(data)
 
-    def coverage_requests(self): return tuple(self._data["coverage"])
-    def notifications(self): return tuple(self._data["notifications"])
+    def coverage_requests(self):
+        return tuple(self._data["coverage"])
+
+    def _conversation(self, conversation_id):
+        conversation_id = conversation_id.strip() or "default"
+        return self._conversations.setdefault(conversation_id, {"facts": {}, "answers": []})
 
     def remember_fact(self, conversation_id, name, value):
-        self._data["facts"].setdefault(conversation_id, {})[name] = value; self._save()
+        self._conversation(conversation_id)["facts"][name] = value
 
     def conversation_facts(self, conversation_id):
-        return dict(self._data["facts"].get(conversation_id, {}))
+        conversation = self._conversations.get(conversation_id)
+        return dict(conversation["facts"]) if conversation else {}
+
+    def conversation_answers(self, conversation_id):
+        conversation = self._conversations.get(conversation_id)
+        return tuple(conversation["answers"]) if conversation else ()
+
+    def notifications(self, conversation_id="default"):
+        return tuple(
+            warning
+            for answer in self.conversation_answers(conversation_id)
+            for warning in answer.warnings
+        )
 
     def _live(self, question):
         if self.live_provider is not None:
-            try: return list(self.live_provider(question))
-            except Exception: return []
+            try:
+                return list(self.live_provider(question))
+            except Exception:
+                return []
         endpoint = os.getenv("LEGAL_RETRIEVAL_ENDPOINT", "").strip()
-        if not endpoint: return []
+        if not endpoint:
+            return []
         try:
-            req = Request(endpoint, data=json.dumps({"question": question}).encode(), headers={"Content-Type": "application/json"}, method="POST")
-            with urlopen(req, timeout=12) as response:
+            request = Request(
+                endpoint,
+                data=json.dumps({"question": question}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(request, timeout=12) as response:
                 body = json.loads(response.read())
             return [self._decode(item) for item in body.get("evidence", [])]
-        except Exception: return []
+        except Exception:
+            return []
 
-    def ask(self, question, conversation_id="default"):
-        historical = bool(re.search(r"\b(19|20)\d{2}\b|historique|ancien|ancienne|ماضي|سنة", question.lower()))
-        pool = list(self.collection())
-        matching = [e for e in pool if self._matches(question, e)]
+    def ask(self, question, conversation_id="default", coverage_topic=""):
+        question = question.strip()
+        if not question:
+            raise ValueError("Question is required")
+        requested_date = self._requested_date(question)
+        matches = self._matching_evidence(question, self.collection(), requested_date)
         path = "stored snapshot"
-        if not matching:
-            matching = [e for e in self._live(question) if self._valid(e) and self._matches(question, e)]
+        if not matches:
+            live = tuple(item for item in self._live(question) if self._valid(item))
+            matches = self._matching_evidence(question, live, requested_date)
             path = "live evidence for this request (not stored)"
-        matching = [e for e in matching if not historical or (e.historical_from and e.historical_to)]
-        if not matching:
-            self.record_coverage_request(question[:180])
-            text = ("La version historique applicable ne peut pas être établie à partir des sources disponibles; aucune règle actuelle n'est substituée." if historical else
-                    "Aucune source vérifiée ne permet de soutenir une réponse. La couverture est insuffisante; aucune règle de droit n'est inventée.")
-            return Answer("abstained", text, ())
-        evidence = tuple(matching[:4])
+        if not matches:
+            if coverage_topic.strip():
+                self.record_coverage_request(coverage_topic)
+            text = (
+                "La version historique applicable ne peut pas être établie à partir des sources disponibles; aucune règle actuelle n'est substituée."
+                if requested_date else
+                "Aucune source vérifiée ne permet de soutenir une réponse. La couverture est insuffisante; aucune règle de droit n'est inventée."
+            )
+            answer = Answer("abstained", text, (), snapshot_id=uuid4().hex)
+            self._conversation(conversation_id)["answers"].append(answer)
+            return answer
+
+        selected = matches[:4]
+        evidence = tuple(item for item, _ in selected)
+        claim_results = tuple(
+            ClaimResult(
+                text=claim.text,
+                kind=claim.kind,
+                supporting_citations=claim.supporting_citations,
+                evidence_id=item.evidence_id,
+                condition=claim.condition,
+            )
+            for item, claims in selected
+            for claim in claims
+        )
         warnings = []
+        selected_ids = {item.evidence_id for item in evidence}
         for candidate in self.candidates():
-            if candidate.affects_citation and any(candidate.affects_citation == item.citation for item in evidence):
-                warning = f"Élément potentiellement pertinent (non intégré): {candidate.title}, {candidate.source_date}, {candidate.evidence_class}. La réponse conserve le snapshot."
-                warnings.append(warning)
-                if warning not in self._data["notifications"]: self._data["notifications"].append(warning)
-        self._save()
+            if candidate.affects_evidence_id in selected_ids:
+                warnings.append(
+                    f"Élément potentiellement pertinent (non intégré): {candidate.title}, "
+                    f"{candidate.source_date}, {candidate.evidence_class}. La réponse conserve le snapshot."
+                )
+
+        snapshot_id = uuid4().hex
         arabic = bool(re.search(r"[\u0600-\u06ff]", question))
-        lines = [(f"الخلاصة محدودة بالمقاطع المحددة ({path})." if arabic else f"Conclusion limitée aux passages identifiés ({path}).")]
-        for item in evidence:
-            kind = {"statute": "texte législatif", "judgment": "raisonnement judiciaire (contexte propre à l'affaire)", "bill": "projet de loi", "research-guide": "guide de recherche, non-source primaire marocaine"}.get(item.evidence_class, item.evidence_class)
-            lines.append(f"{kind} — {item.citation} — {item.title}, {item.source_date}. Currentness: {item.declared_currentness or 'non déclarée'} (déclarée par le propriétaire, non vérifiée).")
-            lines.append((("ترجمة: " if item.is_translation else "النص الأصلي: ") if arabic else ("Traduction : " if item.is_translation else "Passage original : ")) + item.passage)
-            for claim in item.claims: lines.append(("عنصر مدعوم: " if arabic else "Élément appuyé : ") + claim)
-        lines.append("يجب التحقق من الوقائع الناقصة والنطاق والصلاحية الحالية؛ لا توجد نتيجة مضمونة." if arabic else "Les faits manquants, la portée et la validité actuelle doivent être vérifiés; aucune issue n'est garantie.")
-        return Answer("supported-live" if path.startswith("live") else "supported", "\n".join(lines), evidence, tuple(warnings))
+        lines = [
+            (f"الخلاصة محدودة بالمقاطع المحددة ({path})." if arabic else
+             f"Conclusion limitée aux passages identifiés ({path})."),
+            f"Snapshot: {snapshot_id}",
+        ]
+        claim_labels = {
+            "supported": "Élément appuyé",
+            "inference": "Inférence",
+            "recommendation": "Recommandation conditionnelle",
+            "missing-fact": "Fait manquant",
+            "unsupported": "Élément non appuyé",
+        }
+        kind_labels = {
+            "statute": "texte législatif",
+            "judgment": "raisonnement judiciaire (contexte propre à l'affaire)",
+            "bill": "projet de loi",
+            "research-guide": "guide de recherche, non-source primaire marocaine",
+        }
+        for item, claims in selected:
+            kind = kind_labels.get(item.evidence_class, item.evidence_class)
+            lines.append(
+                f"{kind} — {item.citation} — {item.title}, {item.source_date}. "
+                f"Currentness: {item.declared_currentness or 'non déclarée'} "
+                "(déclarée par le propriétaire, non vérifiée)."
+            )
+            if item.is_translation:
+                lines.append(f"Passage original ({item.original_language}) — {item.translation_of} : {item.original_passage}")
+                lines.append(f"Traduction ({item.language}) : {item.passage}")
+            else:
+                prefix = "النص الأصلي: " if arabic else "Passage original : "
+                lines.append(prefix + item.passage)
+            for claim in claims:
+                label = claim_labels[claim.kind]
+                if claim.kind == "recommendation":
+                    lines.append(f"{label} ({claim.condition}) : {claim.text}")
+                else:
+                    lines.append(f"{label} : {claim.text}")
+        lines.append(
+            "يجب التحقق من الوقائع الناقصة والنطاق والصلاحية الحالية؛ لا توجد نتيجة مضمونة."
+            if arabic else
+            "Les faits manquants, la portée et la validité actuelle doivent être vérifiés; aucune issue n'est garantie."
+        )
+        partial = any(result.kind != "supported" for result in claim_results)
+        status = "partial" if partial else "supported"
+        if path.startswith("live"):
+            status += "-live"
+        answer = Answer(
+            status,
+            "\n".join(lines),
+            evidence,
+            tuple(warnings),
+            snapshot_id,
+            claim_results,
+        )
+        self._conversation(conversation_id)["answers"].append(answer)
+        return answer
+
+    @classmethod
+    def _matching_evidence(cls, question, evidence_items, requested_date):
+        matches = []
+        for evidence in evidence_items:
+            if requested_date and not cls._applies_on(evidence, requested_date):
+                continue
+            claims = cls._matching_claims(question, evidence)
+            if any(claim.kind in {"supported", "inference", "recommendation"} for claim in claims):
+                matches.append((evidence, claims))
+        return matches
+
+    @classmethod
+    def _matching_claims(cls, question, evidence):
+        question_words = cls._words(question)
+        topic_match = any(cls._words(topic) <= question_words for topic in evidence.topics)
+        if not topic_match:
+            return ()
+        return tuple(
+            claim
+            for claim in evidence.claims
+            if any(cls._words(term) <= question_words for term in claim.match_terms)
+        )
 
     @staticmethod
-    def _matches(question, evidence):
-        words = lambda text: {w for w in re.findall(r"[\w\u0600-\u06ff]+", text.lower()) if len(w) > 3}
-        q = words(question)
-        material = words(" ".join(evidence.claims))
-        return bool(q and material and len(q & material) >= 2)
+    def _words(text):
+        return {word for word in re.findall(r"[\w\u0600-\u06ff]+", text.lower()) if word}
 
+    @classmethod
+    def _requested_date(cls, question):
+        full_date = re.search(r"\b((?:19|20)\d{2}-\d{2}-\d{2})\b", question)
+        if full_date:
+            return cls._parse_date(full_date.group(1))
+        year = re.search(r"\b((?:19|20)\d{2})\b", question)
+        return cls._parse_date(year.group(1)) if year else None
 
-def configured_live_provider():
-    """Retrieve from a configured retrieval gateway; never generates legal text."""
-    return None
+    @classmethod
+    def _applies_on(cls, evidence, requested_date):
+        if not evidence.historical_from or not evidence.historical_to:
+            return False
+        start = cls._parse_date(evidence.historical_from)
+        end = cls._parse_date(evidence.historical_to, end_of_year=True)
+        return start <= requested_date <= end
+
+    @staticmethod
+    def _parse_date(value, end_of_year=False):
+        if re.fullmatch(r"\d{4}", value):
+            return date(int(value), 12 if end_of_year else 1, 31 if end_of_year else 1)
+        return date.fromisoformat(value)

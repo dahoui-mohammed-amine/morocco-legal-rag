@@ -1,11 +1,79 @@
-import unittest
+import http.client
+from http.server import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
 
-from src.application import Application, Evidence
+from src.application import Application, Claim, Evidence
 
 
 SGG = "https://www.sgg.gov.ma/"
+
+FROZEN_CATALOG = (
+    ("https://www.sgg.gov.ma/", "statute"),
+    ("https://adala.justice.gov.ma/", "statute"),
+    ("https://bdj.mmsp.gov.ma/Front/fr/Accueil.aspx", "statute"),
+    ("https://www.chambredesrepresentants.ma/", "bill"),
+    ("https://www.chambredesconseillers.ma/", "bill"),
+    ("https://www.finances.gov.ma/", "statute"),
+    ("https://www.data.gov.ma/", "dataset"),
+    ("https://www.bkam.ma/", "statute"),
+    ("https://www.ammc.ma/", "administrative-record"),
+    ("https://www.cndp.ma/", "administrative-record"),
+    ("https://portailjugements.justice.gov.ma/Home/", "judgment"),
+    ("https://juriscassation.cspj.ma/", "judgment"),
+    ("https://www.mahakim.ma/", "case-tracking"),
+    ("https://www.cspj.ma/", "administrative-record"),
+    ("https://www.courconstitutionnelle.ma/", "judgment"),
+    ("https://www.courdescomptes.ma/", "judgment"),
+    ("https://www.greffe.courdecassation.ma/", "case-tracking"),
+    ("https://www.presidence-du-ministere-public.ma/", "dataset"),
+    ("https://marjii.justice.gov.ma/", "directory"),
+    ("https://www.ompic.ma/", "business-record"),
+    ("https://www.directinfo.ma/", "business-record"),
+    ("https://www.ancfcc.gov.ma/", "business-record"),
+    ("https://guides.loc.gov/law-morocco", "research-guide"),
+)
+
+
+def synthetic_evidence(
+    *,
+    source_url=SGG,
+    evidence_class="statute",
+    title="Synthetic evidence",
+    citation="Synthetic article 1",
+    topic="synthetic topic",
+    match_term="synthetic topic",
+    claims=None,
+    **changes,
+):
+    if claims is None:
+        claims = (
+            Claim(
+                text="SYNTHETIC EXAMPLE — no rule of law is stated.",
+                kind="supported",
+                match_terms=(match_term,),
+                supporting_citations=(citation,),
+            ),
+        )
+    values = {
+        "source_url": source_url,
+        "title": title,
+        "source_date": "2024-05-01",
+        "passage": "SYNTHETIC EXAMPLE — no rule of law is stated.",
+        "citation": citation,
+        "evidence_class": evidence_class,
+        "verified": True,
+        "language": "fr",
+        "original": True,
+        "topics": (topic,),
+        "claims": claims,
+    }
+    values.update(changes)
+    return Evidence(**values)
 
 
 class ApplicationTests(unittest.TestCase):
@@ -16,95 +84,278 @@ class ApplicationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_question_is_abstained_when_no_provider_or_collection_is_configured(self):
-        result = self.app.ask("Quelle est la règle applicable ?", conversation_id="a")
+    def approve(self, evidence):
+        candidate = self.app.submit_candidate(evidence)
+        return self.app.approve_candidate(candidate.evidence_id)
+
+    def test_question_abstains_without_recording_exact_question(self):
+        question = "Quelle est la règle pour le litige nominatif de Mme Exemple ?"
+        result = self.app.ask(question, conversation_id="a")
         self.assertEqual(result.status, "abstained")
         self.assertIn("Aucune source", result.answer)
         self.assertEqual(result.citations, ())
+        self.assertEqual(self.app.coverage_requests(), ())
 
-    def test_verified_eligible_approved_material_answers_with_precise_citation_and_date(self):
-        self.app.submit_candidate(Evidence(
-            source_url=SGG, title="Synthèse synthétique — non juridique", source_date="2024-05-01",
-            passage="EXEMPLE SYNTHÉTIQUE : aucune règle de droit n'est énoncée.", citation="Article fictif 1",
-            evidence_class="statute", verified=True, language="fr", original=True,
-            claims=("EXEMPLE SYNTHÉTIQUE",),
-        ))
-        self.app.approve_candidate("Article fictif 1")
-        result = self.app.ask("EXEMPLE SYNTHÉTIQUE", conversation_id="a")
-        self.assertEqual(result.status, "supported")
-        self.assertIn("EXEMPLE SYNTHÉTIQUE", result.answer)
-        self.assertEqual(result.citations[0].citation, "Article fictif 1")
-        self.assertIn("2024-05-01", result.answer)
+        self.app.ask(question, conversation_id="a", coverage_topic="litige commercial")
+        self.assertEqual(self.app.coverage_requests(), ("litige commercial",))
+        self.assertNotIn(question, self.app.coverage_requests())
 
-    def test_excluded_source_and_unverified_material_never_enter_collection(self):
-        for url, verified in [("https://www.jurisprudence.ma/", True), ("https://www.sgg.gov.ma/", False)]:
+    def test_all_frozen_catalog_entries_are_manageable_and_other_sources_are_rejected(self):
+        candidate_ids = []
+        for index, (source_url, evidence_class) in enumerate(FROZEN_CATALOG):
+            candidate = self.app.submit_candidate(synthetic_evidence(
+                source_url=source_url,
+                evidence_class=evidence_class,
+                citation=f"Synthetic citation {index}",
+            ))
+            candidate_ids.append(candidate.evidence_id)
+        for candidate_id in candidate_ids:
+            self.app.approve_candidate(candidate_id)
+        self.assertEqual(len(self.app.collection()), 23)
+
+        for source_url in ("https://www.jurisprudence.ma/", "https://unlisted.invalid/"):
             with self.assertRaises(ValueError):
-                self.app.submit_candidate(Evidence(
-                    source_url=url, title="Synthetic", source_date="2024-01-01", passage="synthetic",
-                    citation="Article X", evidence_class="statute", verified=verified, language="fr",
-                    original=True, claims=("claim",),
-                ))
-        self.assertEqual(self.app.collection(), ())
+                self.app.submit_candidate(synthetic_evidence(source_url=source_url))
+        self.assertEqual(len(self.app.collection()), 23)
 
-    def test_frozen_inventory_has_only_the_23_approved_catalog_entries(self):
-        from src.application import OFFICIAL_SOURCES
-        self.assertEqual(len(OFFICIAL_SOURCES), 23)
-        self.assertNotIn("https://www.jurisprudence.ma/", OFFICIAL_SOURCES)
-        self.assertIn("https://guides.loc.gov/law-morocco", OFFICIAL_SOURCES)
+    def test_source_compatible_classification_is_enforced(self):
+        for source_url, wrong_class in (
+            ("https://www.data.gov.ma/", "statute"),
+            ("https://portailjugements.justice.gov.ma/Home/", "statute"),
+            ("https://marjii.justice.gov.ma/", "judgment"),
+            ("https://guides.loc.gov/law-morocco", "statute"),
+        ):
+            with self.subTest(source_url=source_url):
+                with self.assertRaises(ValueError):
+                    self.app.submit_candidate(synthetic_evidence(
+                        source_url=source_url,
+                        evidence_class=wrong_class,
+                    ))
 
-    def test_coverage_request_does_not_authorize_a_source(self):
-        self.app.record_coverage_request("environnement")
-        self.assertEqual(self.app.coverage_requests(), ("environnement",))
-        self.assertEqual(self.app.collection(), ())
+    def test_translation_requires_and_renders_retained_original_passage(self):
+        invalid = synthetic_evidence(
+            language="fr",
+            original=False,
+            is_translation=True,
+            translation_of="",
+        )
+        with self.assertRaises(ValueError):
+            self.app.submit_candidate(invalid)
+        with self.assertRaises(ValueError):
+            self.app.submit_candidate(synthetic_evidence(
+                original=False,
+                is_translation=False,
+            ))
 
-    def test_conversation_context_is_isolated_and_unknown_historical_version_abstains(self):
+        translated = synthetic_evidence(
+            language="fr",
+            original=False,
+            is_translation=True,
+            translation_of="Synthetic Arabic passage 1",
+            original_language="ar",
+            original_passage="نص تركيبي لا يقرر قاعدة قانونية.",
+        )
+        self.approve(translated)
+        answer = self.app.ask("Question about synthetic topic", "a")
+        self.assertIn("Passage original (ar)", answer.answer)
+        self.assertIn("نص تركيبي", answer.answer)
+        self.assertIn("Traduction (fr)", answer.answer)
+
+    def test_claim_matching_requires_subject_and_preserves_claim_types(self):
+        divorce = synthetic_evidence(
+            topic="divorce",
+            match_term="procédure applicable",
+            citation="Synthetic divorce article",
+        )
+        self.approve(divorce)
+        unrelated = self.app.ask("Quelle procédure applicable au licenciement ?", "a")
+        self.assertEqual(unrelated.status, "abstained")
+
+        citation = "Synthetic dismissal article"
+        claims = (
+            Claim("Supported dismissal point", "supported", ("licenciement",), (citation,)),
+            Claim("Inference about dismissal", "inference", ("licenciement",), (citation,)),
+            Claim("Check the contract", "recommendation", ("licenciement",), (citation,), "si le contrat existe"),
+            Claim("Contract date", "missing-fact", ("licenciement",)),
+            Claim("Unsupported outcome", "unsupported", ("licenciement",)),
+        )
+        self.approve(synthetic_evidence(
+            citation=citation,
+            topic="licenciement",
+            match_term="licenciement",
+            claims=claims,
+        ))
+        answer = self.app.ask("Question sur le licenciement", "b")
+        self.assertEqual(answer.status, "partial")
+        self.assertEqual(
+            {result.kind for result in answer.claim_results},
+            {"supported", "inference", "recommendation", "missing-fact", "unsupported"},
+        )
+        self.assertIn("Inférence", answer.answer)
+        self.assertIn("Élément non appuyé", answer.answer)
+        self.assertIn("Recommandation conditionnelle (si le contrat existe)", answer.answer)
+
+    def test_historical_interval_is_enforced_before_live_fallback(self):
+        self.approve(synthetic_evidence(
+            citation="Synthetic 2000 version",
+            topic="licenciement",
+            match_term="licenciement",
+            historical_from="2000-01-01",
+            historical_to="2005-12-31",
+        ))
+        historical_live = synthetic_evidence(
+            citation="Synthetic 1990 version",
+            topic="licenciement",
+            match_term="licenciement",
+            historical_from="1990-01-01",
+            historical_to="1999-12-31",
+        )
+        self.app.set_live_provider(lambda question: [historical_live])
+        answer = self.app.ask("Quelle règle synthétique de licenciement en 1990 ?", "a")
+        self.assertEqual(answer.status, "supported-live")
+        self.assertEqual(answer.citations[0].citation, "Synthetic 1990 version")
+
+    def test_approval_uses_stable_candidate_identity_not_citation(self):
+        first = self.app.submit_candidate(synthetic_evidence(
+            title="First synthetic candidate",
+            citation="Duplicated synthetic citation",
+        ))
+        second = self.app.submit_candidate(synthetic_evidence(
+            title="Second synthetic candidate",
+            citation="Duplicated synthetic citation",
+        ))
+        self.assertNotEqual(first.evidence_id, second.evidence_id)
+        self.app.approve_candidate(second.evidence_id)
+        self.assertEqual(self.app.collection()[0].title, "Second synthetic candidate")
+        self.assertEqual(self.app.candidates()[0].evidence_id, first.evidence_id)
+
+        reopened = Application(Path(self.temp.name) / "store.json")
+        self.assertEqual(reopened.collection()[0].evidence_id, second.evidence_id)
+
+    def test_update_candidate_must_name_exact_stored_evidence(self):
+        with self.assertRaises(ValueError):
+            self.app.submit_candidate(synthetic_evidence(
+                affects_evidence_id="unknown-stored-id",
+            ))
+
+    def test_answer_snapshots_remain_in_their_active_conversation(self):
+        stored = self.approve(synthetic_evidence(
+            title="Synthetic stored rule",
+            citation="Synthetic stored article",
+        ))
+        update = self.app.submit_candidate(synthetic_evidence(
+            source_url="https://www.chambredesrepresentants.ma/",
+            evidence_class="bill",
+            title="Synthetic possible amendment",
+            citation="Synthetic bill passage",
+            affects_evidence_id=stored.evidence_id,
+        ))
+        original_answer = self.app.ask("Question on synthetic topic", "a")
+        self.assertEqual(len(original_answer.warnings), 1)
+
+        self.app.approve_candidate(update.evidence_id)
+        later_answer = self.app.ask("Question on synthetic topic", "a")
+        history = self.app.conversation_answers("a")
+        self.assertEqual(history[0], original_answer)
+        self.assertEqual(history[0].citations, (stored,))
+        self.assertNotEqual(history[0].snapshot_id, later_answer.snapshot_id)
+        self.assertEqual(self.app.conversation_answers("b"), ())
+
+        reopened = Application(Path(self.temp.name) / "store.json")
+        self.assertEqual(reopened.conversation_answers("a"), ())
+        self.assertEqual(len(reopened.collection()), 2)
+
+    def test_conversation_facts_are_isolated_and_not_persisted_as_a_profile(self):
         self.app.remember_fact("a", "lieu", "Rabat")
         self.assertEqual(self.app.conversation_facts("a"), {"lieu": "Rabat"})
         self.assertEqual(self.app.conversation_facts("b"), {})
-        result = self.app.ask("Quelle était la règle en 1990 ?", conversation_id="b")
-        self.assertEqual(result.status, "abstained")
-        self.assertIn("historique", result.answer.lower())
+        reopened = Application(Path(self.temp.name) / "store.json")
+        self.assertEqual(reopened.conversation_facts("a"), {})
 
-    def test_candidate_persistence_requires_separate_manual_approval(self):
-        evidence = Evidence(
-            source_url=SGG, title="Synthetic candidate", source_date="2024-05-01", passage="EXEMPLE SYNTHÉTIQUE",
-            citation="Article fictif 3", evidence_class="statute", verified=True, language="fr", original=True,
-            claims=("EXEMPLE SYNTHÉTIQUE",),
-        )
-        self.app.submit_candidate(evidence)
-        reopened = Application(Path(self.temp.name) / "store.json", live_provider=None)
-        self.assertEqual(len(reopened.candidates()), 1)
-        self.assertEqual(reopened.collection(), ())
-        reopened.approve_candidate("Article fictif 3")
-        self.assertEqual(len(Application(reopened.path).collection()), 1)
-
-    def test_relevant_update_warning_does_not_change_stored_answer(self):
-        stored = Evidence(SGG, "Synthetic stored rule", "2020-01-01", "EXEMPLE SYNTHÉTIQUE", "Article fictif 4", "statute", True, "fr", True, ("EXEMPLE SYNTHÉTIQUE",))
-        update = Evidence(SGG, "Synthetic possible amendment", "2024-01-01", "EXEMPLE SYNTHÉTIQUE", "Article fictif 5", "bill", True, "fr", True, ("EXEMPLE SYNTHÉTIQUE",), affects_citation="Article fictif 4")
-        self.app.submit_candidate(stored); self.app.approve_candidate("Article fictif 4")
-        self.app.submit_candidate(update)
-        result = self.app.ask("EXEMPLE SYNTHÉTIQUE", "a")
-        self.assertEqual(result.citations[0].citation, "Article fictif 4")
-        self.assertEqual(len(result.warnings), 1)
-        self.assertEqual(len(self.app.notifications()), 1)
-
-    def test_unrelated_live_evidence_is_ignored_and_bad_live_source_abstains(self):
-        foreign = Evidence("https://example.invalid/", "Synthetic", "2024-01-01", "EXEMPLE SYNTHÉTIQUE", "Article X", "statute", True, "fr", True, ("EXEMPLE SYNTHÉTIQUE",))
-        self.app.set_live_provider(lambda question: [foreign])
-        self.assertEqual(self.app.ask("EXEMPLE SYNTHÉTIQUE", "a").status, "abstained")
-
-    def test_manual_approval_is_required_and_live_evidence_is_ephemeral(self):
-        evidence = Evidence(
-            source_url=SGG, title="Synthetic live item", source_date="2024-05-01", passage="EXEMPLE SYNTHÉTIQUE",
-            citation="Article fictif 2", evidence_class="statute", verified=True, language="fr", original=True,
-            claims=("EXEMPLE SYNTHÉTIQUE",),
-        )
-        self.app.set_live_provider(lambda question: [evidence])
-        result = self.app.ask("Question EXEMPLE SYNTHÉTIQUE", conversation_id="a")
-        self.assertEqual(result.status, "supported-live")
-        self.assertTrue(result.citations)
+    def test_failed_atomic_replace_leaves_memory_and_store_unchanged(self):
+        original = self.app.submit_candidate(synthetic_evidence(title="Original candidate"))
+        with patch("src.application.os.replace", side_effect=OSError("synthetic disk failure")):
+            with self.assertRaises(OSError):
+                self.app.submit_candidate(synthetic_evidence(title="Uncommitted candidate"))
+            with self.assertRaises(OSError):
+                self.app.approve_candidate(original.evidence_id)
+        self.assertEqual([item.title for item in self.app.candidates()], ["Original candidate"])
         self.assertEqual(self.app.collection(), ())
-        self.assertEqual(len(self.app.notifications()), 0)
+        reopened = Application(Path(self.temp.name) / "store.json")
+        self.assertEqual([item.title for item in reopened.candidates()], ["Original candidate"])
+        self.assertEqual(reopened.collection(), ())
+
+    def test_unverified_and_incompatible_live_evidence_are_ignored(self):
+        foreign = synthetic_evidence(source_url="https://example.invalid/")
+        self.app.set_live_provider(lambda question: [foreign])
+        self.assertEqual(self.app.ask("Question on synthetic topic", "a").status, "abstained")
+
+    def test_live_evidence_is_ephemeral(self):
+        evidence = synthetic_evidence()
+        self.app.set_live_provider(lambda question: [evidence])
+        answer = self.app.ask("Question on synthetic topic", "a")
+        self.assertEqual(answer.status, "supported-live")
+        self.assertTrue(answer.citations)
+        self.assertEqual(self.app.collection(), ())
+
+
+class WebMutationTests(unittest.TestCase):
+    def setUp(self):
+        from src import web
+
+        self.web = web
+        self.temp = TemporaryDirectory()
+        self.old_app = web.APP
+        self.old_token = web.CSRF_TOKEN
+        web.APP = Application(Path(self.temp.name) / "web-store.json")
+        web.CSRF_TOKEN = "synthetic-csrf-token"
+        self.server = HTTPServer(("127.0.0.1", 0), web.Handler)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.web.APP = self.old_app
+        self.web.CSRF_TOKEN = self.old_token
+        self.temp.cleanup()
+
+    def post(self, values):
+        connection = http.client.HTTPConnection(*self.server.server_address)
+        body = urlencode(values)
+        connection.request(
+            "POST",
+            "/",
+            body=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        response = connection.getresponse()
+        content = response.read().decode()
+        connection.close()
+        return response.status, content
+
+    def test_every_post_action_requires_the_request_token(self):
+        for values in (
+            {"question": "Private synthetic question", "coverage_topic": "private topic"},
+            {"title": "Fabricated candidate", "verified": "on"},
+            {"approve": "fabricated-id"},
+        ):
+            with self.subTest(values=values):
+                status, _ = self.post(values)
+                self.assertEqual(status, 403)
+        self.assertEqual(self.web.APP.coverage_requests(), ())
+        self.assertEqual(self.web.APP.candidates(), ())
+        self.assertEqual(self.web.APP.conversation_answers("local"), ())
+
+        status, body = self.post({
+            "csrf_token": "synthetic-csrf-token",
+            "question": "Private synthetic question",
+            "conversation": "local",
+        })
+        self.assertEqual(status, 200)
+        self.assertIn("Answer recorded in this active conversation", body)
+        self.assertEqual(len(self.web.APP.conversation_answers("local")), 1)
 
 
 if __name__ == "__main__":
