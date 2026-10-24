@@ -71,6 +71,8 @@ def synthetic_evidence(
         "original": True,
         "topics": (topic,),
         "claims": claims,
+        "court": "Synthetic court" if evidence_class == "judgment" else "",
+        "case_reference": "Synthetic case 1" if evidence_class == "judgment" else "",
     }
     values.update(changes)
     return Evidence(**values)
@@ -195,6 +197,74 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("Élément non appuyé", answer.answer)
         self.assertIn("Recommandation conditionnelle (si le contrat existe)", answer.answer)
 
+    def test_claim_limitations_are_aggregated_without_an_evidence_cap(self):
+        for index in range(5):
+            self.approve(synthetic_evidence(
+                title=f"Synthetic supported item {index}",
+                citation=f"Synthetic supported citation {index}",
+                topic="coverage scope",
+                match_term="coverage scope",
+            ))
+        self.approve(synthetic_evidence(
+            title="Synthetic unsupported item",
+            citation="Synthetic unsupported citation",
+            topic="coverage scope",
+            claims=(Claim("Unsupported scope", "unsupported", ("coverage scope",)),),
+        ))
+        self.approve(synthetic_evidence(
+            title="Synthetic missing-fact item",
+            citation="Synthetic missing-fact citation",
+            topic="coverage scope",
+            claims=(Claim("Missing scope fact", "missing-fact", ("coverage scope",)),),
+        ))
+
+        answer = self.app.ask("Question about coverage scope", "a")
+        self.assertEqual(answer.status, "partial")
+        self.assertEqual(len(answer.citations), 7)
+        self.assertEqual(
+            {result.kind for result in answer.claim_results},
+            {"supported", "unsupported", "missing-fact"},
+        )
+        self.assertIn("Unsupported scope", answer.answer)
+        self.assertIn("Missing scope fact", answer.answer)
+
+    def test_expired_evidence_cannot_answer_an_ordinary_current_question(self):
+        self.approve(synthetic_evidence(
+            historical_from="1990-01-01",
+            historical_to="1999-12-31",
+        ))
+        answer = self.app.ask("Question on synthetic topic", "a")
+        self.assertEqual(answer.status, "abstained")
+        self.assertEqual(answer.citations, ())
+
+    def test_document_year_is_not_mistaken_for_historical_legal_intent(self):
+        self.approve(synthetic_evidence(
+            source_url="https://www.cspj.ma/",
+            evidence_class="administrative-record",
+            topic="rapport",
+            match_term="rapport",
+        ))
+        answer = self.app.ask("Que prévoit le rapport 2024 ?", "a")
+        self.assertEqual(answer.status, "supported")
+
+    def test_undated_french_and_arabic_historical_requests_abstain(self):
+        self.approve(synthetic_evidence(
+            topic="règle",
+            match_term="règle",
+        ))
+        self.approve(synthetic_evidence(
+            citation="Synthetic Arabic article",
+            language="ar",
+            topic="القاعدة",
+            match_term="القاعدة",
+        ))
+        french = self.app.ask("Quelle était l'ancienne règle ?", "fr")
+        arabic = self.app.ask("ما هي القاعدة القديمة؟", "ar")
+        self.assertEqual(french.status, "abstained")
+        self.assertEqual(arabic.status, "abstained")
+        self.assertIn("historique", french.answer)
+        self.assertIn("historique", arabic.answer)
+
     def test_historical_interval_is_enforced_before_live_fallback(self):
         self.approve(synthetic_evidence(
             citation="Synthetic 2000 version",
@@ -211,9 +281,33 @@ class ApplicationTests(unittest.TestCase):
             historical_to="1999-12-31",
         )
         self.app.set_live_provider(lambda question: [historical_live])
-        answer = self.app.ask("Quelle règle synthétique de licenciement en 1990 ?", "a")
+        answer = self.app.ask("En 1990, quelle règle synthétique de licenciement ?", "a")
         self.assertEqual(answer.status, "supported-live")
         self.assertEqual(answer.citations[0].citation, "Synthetic 1990 version")
+
+    def test_judgment_requires_and_renders_case_context(self):
+        judgment_url = "https://portailjugements.justice.gov.ma/Home/"
+        with self.assertRaises(ValueError):
+            self.app.submit_candidate(synthetic_evidence(
+                source_url=judgment_url,
+                evidence_class="judgment",
+                court="",
+                case_reference="",
+            ))
+
+        self.approve(synthetic_evidence(
+            source_url=judgment_url,
+            evidence_class="judgment",
+            court="Synthetic Commercial Court",
+            case_reference="Synthetic case 42/2024",
+            topic="judgment context",
+            match_term="judgment context",
+        ))
+        answer = self.app.ask("Question on judgment context", "a")
+        self.assertEqual(answer.status, "supported")
+        self.assertIn("Synthetic Commercial Court", answer.answer)
+        self.assertIn("Synthetic case 42/2024", answer.answer)
+        self.assertIn("Décision : 2024-05-01", answer.answer)
 
     def test_approval_uses_stable_candidate_identity_not_citation(self):
         first = self.app.submit_candidate(synthetic_evidence(

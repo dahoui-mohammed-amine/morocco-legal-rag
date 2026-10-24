@@ -26,14 +26,6 @@ EVIDENCE_CLASSES = (
     "research-guide",
 )
 
-CLAIM_KINDS = (
-    "supported",
-    "inference",
-    "recommendation",
-    "missing-fact",
-    "unsupported",
-)
-
 SOURCE_CLASSIFICATIONS = MappingProxyType({
     "https://www.sgg.gov.ma/": frozenset({"statute"}),
     "https://adala.justice.gov.ma/": frozenset({"statute", "administrative-record"}),
@@ -61,6 +53,24 @@ SOURCE_CLASSIFICATIONS = MappingProxyType({
 })
 
 OFFICIAL_SOURCES = frozenset(SOURCE_CLASSIFICATIONS)
+
+
+@dataclass(frozen=True)
+class ClaimKind:
+    citation_required: bool
+    answerable: bool
+    condition_required: bool
+    fully_supported: bool
+    label: str
+
+
+CLAIM_KINDS = MappingProxyType({
+    "supported": ClaimKind(True, True, False, True, "Élément appuyé"),
+    "inference": ClaimKind(True, True, False, False, "Inférence"),
+    "recommendation": ClaimKind(True, True, True, False, "Recommandation conditionnelle"),
+    "missing-fact": ClaimKind(False, False, False, False, "Fait manquant"),
+    "unsupported": ClaimKind(False, False, False, False, "Élément non appuyé"),
+})
 
 
 @dataclass(frozen=True)
@@ -94,6 +104,8 @@ class Evidence:
     historical_from: str = ""
     historical_to: str = ""
     affects_evidence_id: str = ""
+    court: str = ""
+    case_reference: str = ""
 
 
 @dataclass(frozen=True)
@@ -157,6 +169,11 @@ class Application:
                 end = cls._parse_date(evidence.historical_to, end_of_year=True)
                 if start > end:
                     return False
+            if evidence.evidence_class == "judgment":
+                if not evidence.court.strip() or not evidence.case_reference.strip():
+                    return False
+            elif evidence.court or evidence.case_reference:
+                return False
             if evidence.is_translation:
                 if evidence.original or not evidence.translation_of.strip() or not evidence.original_passage.strip():
                     return False
@@ -170,18 +187,19 @@ class Application:
 
     @staticmethod
     def _valid_claim(evidence, claim):
-        if claim.kind not in CLAIM_KINDS or not claim.text.strip():
+        rule = CLAIM_KINDS.get(claim.kind)
+        if rule is None or not claim.text.strip():
             return False
         if not claim.match_terms or any(not Application._words(term) for term in claim.match_terms):
             return False
-        if claim.kind in {"supported", "inference", "recommendation"}:
+        if rule.citation_required:
             if claim.supporting_citations != (evidence.citation,):
                 return False
         elif claim.supporting_citations:
             return False
-        if claim.kind == "recommendation" and not claim.condition.strip():
+        if rule.condition_required and not claim.condition.strip():
             return False
-        if claim.kind != "recommendation" and claim.condition:
+        if not rule.condition_required and claim.condition:
             return False
         return True
 
@@ -257,6 +275,8 @@ class Application:
         if found_index is None:
             raise ValueError("No reviewed candidate has that identity")
         found = data["candidates"].pop(found_index)
+        if not self._valid(self._decode(found)):
+            raise ValueError("Candidate no longer satisfies evidence requirements")
         data["collection"].append(found)
         self._commit(data)
         return self._decode(found)
@@ -326,26 +346,36 @@ class Application:
         question = question.strip()
         if not question:
             raise ValueError("Question is required")
-        requested_date = self._requested_date(question)
-        matches = self._matching_evidence(question, self.collection(), requested_date)
+        historical, requested_date = self._historical_request(question)
+        stored = tuple(item for item in self.collection() if self._valid(item))
+        matches = self._matching_evidence(question, stored, historical, requested_date)
         path = "stored snapshot"
-        if not matches:
+        used_live = False
+        if not self._has_answerable_claim(matches):
+            has_stored_limits = bool(matches)
             live = tuple(item for item in self._live(question) if self._valid(item))
-            matches = self._matching_evidence(question, live, requested_date)
-            path = "live evidence for this request (not stored)"
-        if not matches:
+            live_matches = self._matching_evidence(question, live, historical, requested_date)
+            if self._has_answerable_claim(live_matches):
+                matches += live_matches
+                used_live = True
+                path = (
+                    "stored limitations plus live evidence for this request (live evidence not stored)"
+                    if has_stored_limits else
+                    "live evidence for this request (not stored)"
+                )
+        if not self._has_answerable_claim(matches):
             if coverage_topic.strip():
                 self.record_coverage_request(coverage_topic)
             text = (
                 "La version historique applicable ne peut pas être établie à partir des sources disponibles; aucune règle actuelle n'est substituée."
-                if requested_date else
+                if historical else
                 "Aucune source vérifiée ne permet de soutenir une réponse. La couverture est insuffisante; aucune règle de droit n'est inventée."
             )
             answer = Answer("abstained", text, (), snapshot_id=uuid4().hex)
             self._conversation(conversation_id)["answers"].append(answer)
             return answer
 
-        selected = matches[:4]
+        selected = matches
         evidence = tuple(item for item, _ in selected)
         claim_results = tuple(
             ClaimResult(
@@ -374,13 +404,6 @@ class Application:
              f"Conclusion limitée aux passages identifiés ({path})."),
             f"Snapshot: {snapshot_id}",
         ]
-        claim_labels = {
-            "supported": "Élément appuyé",
-            "inference": "Inférence",
-            "recommendation": "Recommandation conditionnelle",
-            "missing-fact": "Fait manquant",
-            "unsupported": "Élément non appuyé",
-        }
         kind_labels = {
             "statute": "texte législatif",
             "judgment": "raisonnement judiciaire (contexte propre à l'affaire)",
@@ -394,6 +417,11 @@ class Application:
                 f"Currentness: {item.declared_currentness or 'non déclarée'} "
                 "(déclarée par le propriétaire, non vérifiée)."
             )
+            if item.evidence_class == "judgment":
+                lines.append(
+                    f"Juridiction : {item.court} — Affaire : {item.case_reference} — "
+                    f"Décision : {item.source_date}."
+                )
             if item.is_translation:
                 lines.append(f"Passage original ({item.original_language}) — {item.translation_of} : {item.original_passage}")
                 lines.append(f"Traduction ({item.language}) : {item.passage}")
@@ -401,19 +429,19 @@ class Application:
                 prefix = "النص الأصلي: " if arabic else "Passage original : "
                 lines.append(prefix + item.passage)
             for claim in claims:
-                label = claim_labels[claim.kind]
-                if claim.kind == "recommendation":
-                    lines.append(f"{label} ({claim.condition}) : {claim.text}")
+                rule = CLAIM_KINDS[claim.kind]
+                if rule.condition_required:
+                    lines.append(f"{rule.label} ({claim.condition}) : {claim.text}")
                 else:
-                    lines.append(f"{label} : {claim.text}")
+                    lines.append(f"{rule.label} : {claim.text}")
         lines.append(
             "يجب التحقق من الوقائع الناقصة والنطاق والصلاحية الحالية؛ لا توجد نتيجة مضمونة."
             if arabic else
             "Les faits manquants, la portée et la validité actuelle doivent être vérifiés; aucune issue n'est garantie."
         )
-        partial = any(result.kind != "supported" for result in claim_results)
+        partial = any(not CLAIM_KINDS[result.kind].fully_supported for result in claim_results)
         status = "partial" if partial else "supported"
-        if path.startswith("live"):
+        if used_live:
             status += "-live"
         answer = Answer(
             status,
@@ -427,15 +455,23 @@ class Application:
         return answer
 
     @classmethod
-    def _matching_evidence(cls, question, evidence_items, requested_date):
+    def _matching_evidence(cls, question, evidence_items, historical, requested_date):
         matches = []
         for evidence in evidence_items:
-            if requested_date and not cls._applies_on(evidence, requested_date):
+            if not cls._temporally_eligible(evidence, historical, requested_date):
                 continue
             claims = cls._matching_claims(question, evidence)
-            if any(claim.kind in {"supported", "inference", "recommendation"} for claim in claims):
+            if claims:
                 matches.append((evidence, claims))
         return matches
+
+    @staticmethod
+    def _has_answerable_claim(matches):
+        return any(
+            CLAIM_KINDS[claim.kind].answerable
+            for _, claims in matches
+            for claim in claims
+        )
 
     @classmethod
     def _matching_claims(cls, question, evidence):
@@ -454,12 +490,40 @@ class Application:
         return {word for word in re.findall(r"[\w\u0600-\u06ff]+", text.lower()) if word}
 
     @classmethod
-    def _requested_date(cls, question):
-        full_date = re.search(r"\b((?:19|20)\d{2}-\d{2}-\d{2})\b", question)
+    def _historical_request(cls, question):
+        normalized = question.lower().translate(str.maketrans(
+            "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
+            "01234567890123456789",
+        ))
+        historical_cue = bool(re.search(
+            r"\b(?:historique|anciens?|anciennes?|autrefois|auparavant|précédemment|était|étaient)\b"
+            r"|à l['’]époque|en vigueur (?:en|au)|applicable (?:en|au)"
+            r"|تاريخي|تاريخية|قديم|قديمة|سابقا|سابقاً|آنذاك|في ذلك الوقت|كان|كانت",
+            normalized,
+        ))
+        legal_period = bool(re.search(
+            r"\b(?:règle|droit|loi|texte|version|procédure|disposition)\b.{0,80}"
+            r"\b(?:en|au)\s+(?:19|20)\d{2}"
+            r"|\b(?:en|au)\s+(?:19|20)\d{2}.{0,80}"
+            r"\b(?:règle|droit|loi|texte|version|procédure|disposition)\b"
+            r"|(?:القانون|القاعدة|النص|النسخة|الإجراء).{0,80}(?:سنة|عام|في)\s*(?:19|20)\d{2}",
+            normalized,
+        ))
+        if not historical_cue and not legal_period:
+            return False, None
+        full_date = re.search(r"\b((?:19|20)\d{2}-\d{2}-\d{2})\b", normalized)
         if full_date:
-            return cls._parse_date(full_date.group(1))
-        year = re.search(r"\b((?:19|20)\d{2})\b", question)
-        return cls._parse_date(year.group(1)) if year else None
+            return True, cls._parse_date(full_date.group(1))
+        year = re.search(r"\b((?:19|20)\d{2})\b", normalized)
+        return True, cls._parse_date(year.group(1)) if year else None
+
+    @classmethod
+    def _temporally_eligible(cls, evidence, historical, requested_date):
+        if historical:
+            return requested_date is not None and cls._applies_on(evidence, requested_date)
+        if evidence.historical_from:
+            return cls._applies_on(evidence, date.today())
+        return True
 
     @classmethod
     def _applies_on(cls, evidence, requested_date):
