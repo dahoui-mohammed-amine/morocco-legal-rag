@@ -98,6 +98,14 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(result.citations, ())
         self.assertEqual(self.app.coverage_requests(), ())
 
+        with self.assertRaises(ValueError):
+            self.app.ask(
+                question,
+                conversation_id="a",
+                coverage_topic=f"  {question.upper()}  ",
+            )
+        self.assertEqual(self.app.coverage_requests(), ())
+
         self.app.ask(question, conversation_id="a", coverage_topic="litige commercial")
         self.assertEqual(self.app.coverage_requests(), ("litige commercial",))
         self.assertNotIn(question, self.app.coverage_requests())
@@ -285,6 +293,61 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(answer.status, "supported-live")
         self.assertEqual(answer.citations[0].citation, "Synthetic 1990 version")
 
+    def test_historical_phrasing_is_bounded_in_french_and_arabic(self):
+        self.approve(synthetic_evidence(
+            citation="Synthetic historical article 5",
+            topic="article 5",
+            match_term="article 5",
+            historical_from="1990-01-01",
+            historical_to="1990-12-31",
+        ))
+        self.approve(synthetic_evidence(
+            citation="Synthetic current article 5",
+            topic="article 5",
+            match_term="article 5",
+        ))
+        historical = self.app.ask("Que prévoyait l’article 5 en 1990 ?", "fr")
+        self.assertEqual(historical.status, "supported")
+        self.assertEqual(
+            [item.citation for item in historical.citations],
+            ["Synthetic historical article 5"],
+        )
+
+        self.approve(synthetic_evidence(
+            citation="Synthetic workplace article",
+            language="ar",
+            topic="مكان العمل",
+            match_term="مكان العمل",
+        ))
+        current = self.app.ask("ما هي قاعدة مكان العمل؟", "ar")
+        self.assertEqual(current.status, "supported")
+        self.assertEqual(current.citations[0].citation, "Synthetic workplace article")
+
+    def test_year_request_requires_and_displays_full_period_coverage(self):
+        first = synthetic_evidence(
+            citation="Synthetic first-half version",
+            topic="règle",
+            match_term="règle",
+            historical_from="2024-01-01",
+            historical_to="2024-06-30",
+        )
+        second = synthetic_evidence(
+            citation="Synthetic second-half version",
+            topic="règle",
+            match_term="règle",
+            historical_from="2024-07-01",
+            historical_to="2024-12-31",
+        )
+        self.approve(first)
+        incomplete = self.app.ask("Quelle règle était applicable en 2024 ?", "a")
+        self.assertEqual(incomplete.status, "abstained")
+
+        self.approve(second)
+        complete = self.app.ask("Quelle règle était applicable en 2024 ?", "a")
+        self.assertEqual(complete.status, "supported")
+        self.assertEqual(len(complete.citations), 2)
+        self.assertIn("Plusieurs versions", complete.answer)
+
     def test_judgment_requires_and_renders_case_context(self):
         judgment_url = "https://portailjugements.justice.gov.ma/Home/"
         with self.assertRaises(ValueError):
@@ -359,9 +422,37 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(reopened.conversation_answers("a"), ())
         self.assertEqual(len(reopened.collection()), 2)
 
+    def test_later_update_warns_existing_snapshot_without_rewriting_it(self):
+        stored = self.approve(synthetic_evidence(
+            title="Synthetic original rule",
+            citation="Synthetic original article",
+        ))
+        original = self.app.ask("Question on synthetic topic", " case-a ")
+        self.assertEqual(original.warnings, ())
+
+        update = self.app.submit_candidate(synthetic_evidence(
+            source_url="https://www.chambredesrepresentants.ma/",
+            evidence_class="bill",
+            title="Synthetic later bill",
+            citation="Synthetic later passage",
+            affects_evidence_id=stored.evidence_id,
+        ))
+        warned = self.app.conversation_answers("case-a")[0]
+        self.assertEqual(len(warned.warnings), 1)
+        self.assertEqual(warned.answer, original.answer)
+        self.assertEqual(warned.citations, original.citations)
+        self.assertEqual(warned.snapshot_id, original.snapshot_id)
+        self.assertEqual(len(self.app.notifications(" case-a ")), 1)
+
+        self.app.approve_candidate(update.evidence_id)
+        approved_warning = self.app.conversation_answers(" case-a ")[0]
+        self.assertEqual(approved_warning.warnings, warned.warnings)
+        self.assertEqual(approved_warning.answer, original.answer)
+
     def test_conversation_facts_are_isolated_and_not_persisted_as_a_profile(self):
-        self.app.remember_fact("a", "lieu", "Rabat")
+        self.app.remember_fact(" a ", "lieu", "Rabat")
         self.assertEqual(self.app.conversation_facts("a"), {"lieu": "Rabat"})
+        self.assertEqual(self.app.conversation_facts(" a "), {"lieu": "Rabat"})
         self.assertEqual(self.app.conversation_facts("b"), {})
         reopened = Application(Path(self.temp.name) / "store.json")
         self.assertEqual(reopened.conversation_facts("a"), {})
@@ -445,11 +536,13 @@ class WebMutationTests(unittest.TestCase):
         status, body = self.post({
             "csrf_token": "synthetic-csrf-token",
             "question": "Private synthetic question",
-            "conversation": "local",
+            "conversation": " case-a ",
         })
         self.assertEqual(status, 200)
         self.assertIn("Answer recorded in this active conversation", body)
-        self.assertEqual(len(self.web.APP.conversation_answers("local")), 1)
+        self.assertIn("abstained — snapshot", body)
+        self.assertNotIn("No answers in this active conversation", body)
+        self.assertEqual(len(self.web.APP.conversation_answers("case-a")), 1)
 
 
 if __name__ == "__main__":

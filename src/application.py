@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
-from datetime import date
+from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from types import MappingProxyType
+import unicodedata
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -125,6 +126,13 @@ class Answer:
     warnings: tuple[str, ...] = ()
     snapshot_id: str = ""
     claim_results: tuple[ClaimResult, ...] = ()
+
+
+@dataclass(frozen=True)
+class TemporalRequest:
+    historical: bool
+    start: date | None = None
+    end: date | None = None
 
 
 class Application:
@@ -284,12 +292,14 @@ class Application:
     def collection(self):
         return tuple(self._decode(item) for item in self._data["collection"])
 
-    def record_coverage_request(self, topic):
+    def _record_coverage_request(self, topic, question):
         topic = " ".join(topic.split())
         if not topic:
             return
         if len(topic) > 80:
             raise ValueError("Coverage topic must be 80 characters or fewer")
+        if self._normalized_text(topic) == self._normalized_text(question):
+            raise ValueError("Coverage topic must not repeat the exact question")
         if topic not in self._data["coverage"]:
             data = deepcopy(self._data)
             data["coverage"].append(topic)
@@ -298,27 +308,39 @@ class Application:
     def coverage_requests(self):
         return tuple(self._data["coverage"])
 
+    @staticmethod
+    def _conversation_id(conversation_id):
+        return conversation_id.strip() or "default"
+
     def _conversation(self, conversation_id):
-        conversation_id = conversation_id.strip() or "default"
-        return self._conversations.setdefault(conversation_id, {"facts": {}, "answers": []})
+        identity = self._conversation_id(conversation_id)
+        return self._conversations.setdefault(identity, {"facts": {}, "answers": []})
 
     def remember_fact(self, conversation_id, name, value):
         self._conversation(conversation_id)["facts"][name] = value
 
     def conversation_facts(self, conversation_id):
-        conversation = self._conversations.get(conversation_id)
+        conversation = self._conversations.get(self._conversation_id(conversation_id))
         return dict(conversation["facts"]) if conversation else {}
 
     def conversation_answers(self, conversation_id):
-        conversation = self._conversations.get(conversation_id)
-        return tuple(conversation["answers"]) if conversation else ()
+        conversation = self._conversations.get(self._conversation_id(conversation_id))
+        if not conversation:
+            return ()
+        return tuple(
+            replace(
+                answer,
+                warnings=tuple(dict.fromkeys((*answer.warnings, *self._warnings_for(answer.citations)))),
+            )
+            for answer in conversation["answers"]
+        )
 
     def notifications(self, conversation_id="default"):
-        return tuple(
+        return tuple(dict.fromkeys(
             warning
             for answer in self.conversation_answers(conversation_id)
             for warning in answer.warnings
-        )
+        ))
 
     def _live(self, question):
         if self.live_provider is not None:
@@ -346,29 +368,29 @@ class Application:
         question = question.strip()
         if not question:
             raise ValueError("Question is required")
-        historical, requested_date = self._historical_request(question)
+        temporal = self._historical_request(question)
         stored = tuple(item for item in self.collection() if self._valid(item))
-        matches = self._matching_evidence(question, stored, historical, requested_date)
+        matches = self._matching_evidence(question, stored, temporal)
         path = "stored snapshot"
         used_live = False
-        if not self._has_answerable_claim(matches):
+        if not self._can_answer(matches, temporal):
             has_stored_limits = bool(matches)
             live = tuple(item for item in self._live(question) if self._valid(item))
-            live_matches = self._matching_evidence(question, live, historical, requested_date)
-            if self._has_answerable_claim(live_matches):
-                matches += live_matches
+            live_matches = self._matching_evidence(question, live, temporal)
+            matches += live_matches
+            if live_matches and self._can_answer(matches, temporal):
                 used_live = True
                 path = (
                     "stored limitations plus live evidence for this request (live evidence not stored)"
                     if has_stored_limits else
                     "live evidence for this request (not stored)"
                 )
-        if not self._has_answerable_claim(matches):
+        if not self._can_answer(matches, temporal):
             if coverage_topic.strip():
-                self.record_coverage_request(coverage_topic)
+                self._record_coverage_request(coverage_topic, question)
             text = (
                 "La version historique applicable ne peut pas être établie à partir des sources disponibles; aucune règle actuelle n'est substituée."
-                if historical else
+                if temporal.historical else
                 "Aucune source vérifiée ne permet de soutenir une réponse. La couverture est insuffisante; aucune règle de droit n'est inventée."
             )
             answer = Answer("abstained", text, (), snapshot_id=uuid4().hex)
@@ -388,14 +410,7 @@ class Application:
             for item, claims in selected
             for claim in claims
         )
-        warnings = []
-        selected_ids = {item.evidence_id for item in evidence}
-        for candidate in self.candidates():
-            if candidate.affects_evidence_id in selected_ids:
-                warnings.append(
-                    f"Élément potentiellement pertinent (non intégré): {candidate.title}, "
-                    f"{candidate.source_date}, {candidate.evidence_class}. La réponse conserve le snapshot."
-                )
+        warnings = self._warnings_for(evidence)
 
         snapshot_id = uuid4().hex
         arabic = bool(re.search(r"[\u0600-\u06ff]", question))
@@ -404,6 +419,14 @@ class Application:
              f"Conclusion limitée aux passages identifiés ({path})."),
             f"Snapshot: {snapshot_id}",
         ]
+        intervals = {
+            (item.historical_from, item.historical_to)
+            for item, claims in selected
+            if item.historical_from
+            and any(CLAIM_KINDS[claim.kind].answerable for claim in claims)
+        }
+        if temporal.historical and temporal.start != temporal.end and len(intervals) > 1:
+            lines.append("Plusieurs versions couvrent la période demandée; elles sont présentées séparément.")
         kind_labels = {
             "statute": "texte législatif",
             "judgment": "raisonnement judiciaire (contexte propre à l'affaire)",
@@ -447,7 +470,7 @@ class Application:
             status,
             "\n".join(lines),
             evidence,
-            tuple(warnings),
+            warnings,
             snapshot_id,
             claim_results,
         )
@@ -455,15 +478,23 @@ class Application:
         return answer
 
     @classmethod
-    def _matching_evidence(cls, question, evidence_items, historical, requested_date):
+    def _matching_evidence(cls, question, evidence_items, temporal):
         matches = []
         for evidence in evidence_items:
-            if not cls._temporally_eligible(evidence, historical, requested_date):
+            if not cls._temporally_eligible(evidence, temporal):
                 continue
             claims = cls._matching_claims(question, evidence)
             if claims:
                 matches.append((evidence, claims))
         return matches
+
+    @classmethod
+    def _can_answer(cls, matches, temporal):
+        if not cls._has_answerable_claim(matches):
+            return False
+        if not temporal.historical:
+            return True
+        return cls._historical_coverage_established(matches, temporal)
 
     @staticmethod
     def _has_answerable_claim(matches):
@@ -472,6 +503,42 @@ class Application:
             for _, claims in matches
             for claim in claims
         )
+
+    @classmethod
+    def _historical_coverage_established(cls, matches, temporal):
+        if temporal.start is None or temporal.end is None:
+            return False
+        intervals = []
+        for evidence, claims in matches:
+            if not any(CLAIM_KINDS[claim.kind].answerable for claim in claims):
+                continue
+            start = max(temporal.start, cls._parse_date(evidence.historical_from))
+            end = min(temporal.end, cls._parse_date(evidence.historical_to, end_of_year=True))
+            intervals.append((start, end))
+        cursor = temporal.start
+        for start, end in sorted(intervals):
+            if start > cursor:
+                return False
+            if end >= cursor:
+                cursor = end + timedelta(days=1)
+            if cursor > temporal.end:
+                return True
+        return False
+
+    def _warnings_for(self, citations):
+        cited_ids = {item.evidence_id for item in citations}
+        warnings = []
+        for update in (*self.candidates(), *self.collection()):
+            if (
+                self._valid(update)
+                and update.affects_evidence_id in cited_ids
+                and update.evidence_id not in cited_ids
+            ):
+                warnings.append(
+                    f"Élément potentiellement pertinent (non intégré): {update.title}, "
+                    f"{update.source_date}, {update.evidence_class}. La réponse conserve le snapshot."
+                )
+        return tuple(dict.fromkeys(warnings))
 
     @classmethod
     def _matching_claims(cls, question, evidence):
@@ -487,7 +554,11 @@ class Application:
 
     @staticmethod
     def _words(text):
-        return {word for word in re.findall(r"[\w\u0600-\u06ff]+", text.lower()) if word}
+        return set(re.findall(r"\w+", text.lower()))
+
+    @staticmethod
+    def _normalized_text(text):
+        return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
     @classmethod
     def _historical_request(cls, question):
@@ -496,31 +567,52 @@ class Application:
             "01234567890123456789",
         ))
         historical_cue = bool(re.search(
-            r"\b(?:historique|anciens?|anciennes?|autrefois|auparavant|précédemment|était|étaient)\b"
+            r"\b(?:historique|anciens?|anciennes?|autrefois|auparavant|précédemment)\b"
             r"|à l['’]époque|en vigueur (?:en|au)|applicable (?:en|au)"
-            r"|تاريخي|تاريخية|قديم|قديمة|سابقا|سابقاً|آنذاك|في ذلك الوقت|كان|كانت",
+            r"|\b(?:ال)?(?:تاريخي|تاريخية|قديم|قديمة)\b"
+            r"|\b(?:سابقا|سابقاً|آنذاك)\b|في ذلك الوقت",
+            normalized,
+        ))
+        legal_terms_fr = r"article|règle|droit|loi|texte|version|procédure|disposition|jugement|arrêt"
+        legal_terms_ar = r"المادة|القانون|القاعدة|النص|النسخة|الإجراء|الحكم|القرار"
+        legal_past = bool(re.search(
+            rf"\b(?:prévoyait|prévoyaient)\b.{{0,80}}\b(?:{legal_terms_fr})\b"
+            rf"|\b(?:{legal_terms_fr})\b.{{0,80}}\b(?:prévoyait|prévoyaient)\b"
+            rf"|\b(?:كان|كانت)\b.{{0,80}}\b(?:{legal_terms_ar})\b"
+            rf"|\b(?:{legal_terms_ar})\b.{{0,80}}\b(?:كان|كانت)\b",
             normalized,
         ))
         legal_period = bool(re.search(
-            r"\b(?:règle|droit|loi|texte|version|procédure|disposition)\b.{0,80}"
+            rf"\b(?:{legal_terms_fr})\b.{{0,80}}"
             r"\b(?:en|au)\s+(?:19|20)\d{2}"
             r"|\b(?:en|au)\s+(?:19|20)\d{2}.{0,80}"
-            r"\b(?:règle|droit|loi|texte|version|procédure|disposition)\b"
-            r"|(?:القانون|القاعدة|النص|النسخة|الإجراء).{0,80}(?:سنة|عام|في)\s*(?:19|20)\d{2}",
+            rf"\b(?:{legal_terms_fr})\b"
+            rf"|\b(?:{legal_terms_ar})\b.{{0,80}}(?:سنة|عام|في)\s*(?:19|20)\d{{2}}"
+            rf"|(?:سنة|عام|في)\s*(?:19|20)\d{{2}}.{{0,80}}\b(?:{legal_terms_ar})\b",
             normalized,
         ))
-        if not historical_cue and not legal_period:
-            return False, None
+        if not historical_cue and not legal_past and not legal_period:
+            return TemporalRequest(False)
         full_date = re.search(r"\b((?:19|20)\d{2}-\d{2}-\d{2})\b", normalized)
         if full_date:
-            return True, cls._parse_date(full_date.group(1))
+            requested = cls._parse_date(full_date.group(1))
+            return TemporalRequest(True, requested, requested)
         year = re.search(r"\b((?:19|20)\d{2})\b", normalized)
-        return True, cls._parse_date(year.group(1)) if year else None
+        if year:
+            requested_year = int(year.group(1))
+            return TemporalRequest(True, date(requested_year, 1, 1), date(requested_year, 12, 31))
+        return TemporalRequest(True)
 
     @classmethod
-    def _temporally_eligible(cls, evidence, historical, requested_date):
-        if historical:
-            return requested_date is not None and cls._applies_on(evidence, requested_date)
+    def _temporally_eligible(cls, evidence, temporal):
+        if temporal.historical:
+            if temporal.start is None or temporal.end is None:
+                return False
+            if not evidence.historical_from or not evidence.historical_to:
+                return False
+            start = cls._parse_date(evidence.historical_from)
+            end = cls._parse_date(evidence.historical_to, end_of_year=True)
+            return start <= temporal.end and end >= temporal.start
         if evidence.historical_from:
             return cls._applies_on(evidence, date.today())
         return True
