@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
                     affects_evidence_id=value("affects_evidence_id"),
                     court=value("court"),
                     case_reference=value("case_reference"),
-                ))
+                ), conversation_id)
                 message = "Candidate recorded for review only; it is not yet in the collection."
             else:
                 message = "No action taken."

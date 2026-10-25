@@ -118,6 +118,12 @@ class ApplicationTests(unittest.TestCase):
                 conversation_id="a",
                 coverage_topic="Quelle règle s'applique à Mme Exemple?",
             )
+        with self.assertRaises(ValueError):
+            self.app.ask(
+                "Quelle règle pour Mme Élodie ?",
+                conversation_id="a",
+                coverage_topic="Quelle regle pour Mme Elodie?",
+            )
         self.assertEqual(self.app.coverage_requests(), ())
 
         self.app.ask(question, conversation_id="a", coverage_topic="litige commercial")
@@ -293,6 +299,14 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(answer.status, "abstained")
         self.assertEqual(answer.citations, ())
 
+    def test_historical_language_is_bounded_to_the_legal_request_clause(self):
+        self.approve(synthetic_evidence(topic="règle", match_term="règle"))
+        answer = self.app.ask(
+            "Le rapport était incomplet en 2024; quelle règle s'applique aujourd'hui ?",
+            "a",
+        )
+        self.assertEqual(answer.status, "supported")
+
     def test_undated_french_and_arabic_historical_requests_abstain(self):
         self.approve(synthetic_evidence(
             topic="règle",
@@ -306,8 +320,10 @@ class ApplicationTests(unittest.TestCase):
         ))
         french = self.app.ask("Quelle était l'ancienne règle ?", "fr")
         arabic = self.app.ask("ما هي القاعدة القديمة؟", "ar")
+        arabic_previous = self.app.ask("ما هي القاعدة السابقة؟", "ar-previous")
         self.assertEqual(french.status, "abstained")
         self.assertEqual(arabic.status, "abstained")
+        self.assertEqual(arabic_previous.status, "abstained")
         self.assertIn("historique", french.answer)
         self.assertIn("historique", arabic.answer)
 
@@ -487,6 +503,32 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(approved_warning.warnings, warned.warnings)
         self.assertEqual(approved_warning.answer, original.answer)
 
+    def test_live_passage_lineage_is_stable_only_within_its_conversation(self):
+        live = synthetic_evidence(topic="live provision", match_term="live provision")
+        self.app.set_live_provider(lambda question: [live])
+        first = self.app.ask("Question on live provision", "a")
+        repeated = self.app.ask("Question on live provision", "a")
+        separate = self.app.ask("Question on live provision", "b")
+        lineage = first.citations[0].evidence_id
+        self.assertTrue(lineage)
+        self.assertEqual(repeated.citations[0].evidence_id, lineage)
+        self.assertNotEqual(separate.citations[0].evidence_id, lineage)
+
+        update = synthetic_evidence(
+            source_url="https://www.chambredesrepresentants.ma/",
+            evidence_class="bill",
+            title="Synthetic live provision update",
+            citation="Synthetic update passage",
+            affects_evidence_id=lineage,
+        )
+        with self.assertRaises(ValueError):
+            self.app.submit_candidate(update, conversation_id="b")
+        self.app.submit_candidate(update, conversation_id="a")
+        warned = self.app.conversation_answers("a")[0]
+        self.assertEqual(len(warned.warnings), 1)
+        self.assertEqual(warned.answer, first.answer)
+        self.assertEqual(self.app.notifications("b"), ())
+
     def test_failed_atomic_replace_leaves_memory_and_store_unchanged(self):
         original = self.app.submit_candidate(synthetic_evidence(title="Original candidate"))
         with patch("src.application.os.replace", side_effect=OSError("synthetic disk failure")):
@@ -506,6 +548,23 @@ class ApplicationTests(unittest.TestCase):
         integer_true = synthetic_evidence(verified=1)
         self.app.set_live_provider(lambda question: [foreign, string_false, integer_true])
         self.assertEqual(self.app.ask("Question on synthetic topic", "a").status, "abstained")
+
+    def test_nonboolean_origin_flags_and_string_match_metadata_are_rejected(self):
+        false_original = synthetic_evidence(original="false", is_translation=False)
+        string_metadata = synthetic_evidence(
+            topic="droit",
+            topics="droit",
+            claims=(Claim(
+                "Unrelated synthetic claim",
+                "supported",
+                "droit",
+                ("Synthetic article 1",),
+            ),),
+        )
+        self.app.set_live_provider(lambda question: [false_original, string_metadata])
+        answer = self.app.ask("Quelle règle d’entreprise ?", "a")
+        self.assertEqual(answer.status, "abstained")
+        self.assertEqual(answer.citations, ())
 
     def test_empty_live_identity_does_not_link_unrelated_update_warnings(self):
         self.approve(synthetic_evidence(

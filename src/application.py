@@ -168,9 +168,15 @@ class Application:
             cls._parse_date(evidence.source_date)
             if evidence.language not in {"ar", "fr"}:
                 return False
-            if not evidence.topics or any(not cls._words(topic) for topic in evidence.topics):
+            if type(evidence.original) is not bool or type(evidence.is_translation) is not bool:
                 return False
-            if not evidence.claims or any(not cls._valid_claim(evidence, claim) for claim in evidence.claims):
+            if evidence.original == evidence.is_translation:
+                return False
+            if not cls._text_tuple(evidence.topics):
+                return False
+            if not isinstance(evidence.claims, tuple) or not evidence.claims:
+                return False
+            if any(not cls._valid_claim(evidence, claim) for claim in evidence.claims):
                 return False
             if bool(evidence.historical_from) != bool(evidence.historical_to):
                 return False
@@ -200,7 +206,11 @@ class Application:
         rule = CLAIM_KINDS.get(claim.kind)
         if rule is None or not claim.text.strip():
             return False
-        if not claim.match_terms or any(not Application._words(term) for term in claim.match_terms):
+        if not Application._text_tuple(claim.match_terms):
+            return False
+        if not isinstance(claim.supporting_citations, tuple) or any(
+            not isinstance(citation, str) for citation in claim.supporting_citations
+        ):
             return False
         if rule.citation_required:
             if claim.supporting_citations != (evidence.citation,):
@@ -214,20 +224,36 @@ class Application:
         return True
 
     @staticmethod
+    def _text_tuple(value):
+        return (
+            isinstance(value, tuple)
+            and bool(value)
+            and all(isinstance(item, str) and Application._words(item) for item in value)
+        )
+
+    @staticmethod
+    def _decoded_sequence(value):
+        if not isinstance(value, (list, tuple)):
+            raise TypeError("Expected a sequence")
+        return tuple(value)
+
+    @staticmethod
     def _decode_claim(raw):
         return Claim(
             text=raw["text"],
             kind=raw["kind"],
-            match_terms=tuple(raw["match_terms"]),
-            supporting_citations=tuple(raw.get("supporting_citations", ())),
+            match_terms=Application._decoded_sequence(raw["match_terms"]),
+            supporting_citations=Application._decoded_sequence(raw.get("supporting_citations", ())),
             condition=raw.get("condition", ""),
         )
 
     @classmethod
     def _decode(cls, raw):
         values = dict(raw)
-        values["topics"] = tuple(values["topics"])
-        values["claims"] = tuple(cls._decode_claim(claim) for claim in values["claims"])
+        values["topics"] = cls._decoded_sequence(values["topics"])
+        values["claims"] = tuple(
+            cls._decode_claim(claim) for claim in cls._decoded_sequence(values["claims"])
+        )
         return Evidence(**values)
 
     @staticmethod
@@ -260,14 +286,14 @@ class Application:
         self._persist(data)
         self._data = data
 
-    def submit_candidate(self, evidence):
+    def submit_candidate(self, evidence, conversation_id="default"):
         candidate = replace(evidence, evidence_id=uuid4().hex)
         if not self._valid(candidate):
             raise ValueError("Candidate is outside the frozen inventory or has invalid evidence metadata")
-        if candidate.affects_evidence_id and candidate.affects_evidence_id not in {
-            item.evidence_id for item in self.collection()
-        }:
-            raise ValueError("Potential updates must identify an exact stored evidence item")
+        known_targets = {item.evidence_id for item in self.collection()}
+        known_targets.update(self._conversation_citation_ids(conversation_id))
+        if candidate.affects_evidence_id and candidate.affects_evidence_id not in known_targets:
+            raise ValueError("Potential updates must identify an exact stored or active-conversation passage")
         data = deepcopy(self._data)
         data["candidates"].append(self._encode(candidate))
         self._commit(data)
@@ -316,7 +342,31 @@ class Application:
 
     def _conversation(self, conversation_id):
         identity = self._conversation_id(conversation_id)
-        return self._conversations.setdefault(identity, {"answers": []})
+        return self._conversations.setdefault(identity, {"answers": [], "lineages": {}})
+
+    def _conversation_citation_ids(self, conversation_id):
+        conversation = self._conversations.get(self._conversation_id(conversation_id))
+        if not conversation:
+            return set()
+        return {
+            citation.evidence_id
+            for answer in conversation["answers"]
+            for citation in answer.citations
+            if citation.evidence_id
+        }
+
+    def _local_live_evidence(self, evidence, conversation_id):
+        conversation = self._conversation(conversation_id)
+        signature = (
+            evidence.source_url,
+            evidence.evidence_class,
+            evidence.citation,
+            evidence.historical_from,
+            evidence.historical_to,
+            evidence.case_reference,
+        )
+        lineage = conversation["lineages"].setdefault(signature, f"local-{uuid4().hex}")
+        return replace(evidence, evidence_id=lineage)
 
     def conversation_answers(self, conversation_id):
         conversation = self._conversations.get(self._conversation_id(conversation_id))
@@ -371,7 +421,10 @@ class Application:
         if not self._can_answer(matches, temporal):
             has_stored_limits = bool(matches)
             live = tuple(item for item in self._live(question) if self._valid(item))
-            live_matches = self._matching_evidence(question, live, temporal)
+            live_matches = tuple(
+                (self._local_live_evidence(item, conversation_id), claims)
+                for item, claims in self._matching_evidence(question, live, temporal)
+            )
             matches += live_matches
             if live_matches and self._can_answer(matches, temporal):
                 used_live = True
@@ -435,6 +488,7 @@ class Application:
                 f"Currentness: {item.declared_currentness or 'non déclarée'} "
                 "(déclarée par le propriétaire, non vérifiée)."
             )
+            lines.append(f"Identifiant de passage : {item.evidence_id}.")
             if item.evidence_class == "judgment":
                 lines.append(
                     f"Juridiction : {item.court} — Affaire : {item.case_reference} — "
@@ -554,12 +608,14 @@ class Application:
 
     @staticmethod
     def _normalized_text(text):
-        normalized = unicodedata.normalize("NFKC", text).casefold()
+        normalized = unicodedata.normalize("NFKD", text.casefold())
+        normalized = "".join(character for character in normalized if not unicodedata.combining(character))
         return " ".join(re.findall(r"\w+", normalized))
 
     @staticmethod
     def _applicability_token(normalized, legal_terms_fr, legal_terms_ar):
         date_token = r"(?:19|20)\d{2}(?:-\d{2}-\d{2})?"
+        clause = r"[^;.!?؟\n]"
         direct_patterns = (
             rf"\b(?:applicable|en vigueur)\s+(?:en|au)\s+(?P<date>{date_token})\b",
             rf"(?:ساري|نافذ|مطبق)\w*\s+(?:في|سنة|عام)\s*(?P<date>{date_token})\b",
@@ -569,7 +625,7 @@ class Application:
             if match:
                 return match.group("date")
         for match in re.finditer(
-            rf"\b(?:en|au)\s+(?P<date>{date_token})\b(?P<context>.{{0,80}}?)"
+            rf"\b(?:en|au)\s+(?P<date>{date_token})\b(?P<context>{clause}{{0,80}}?)"
             rf"\b(?:{legal_terms_fr})\b",
             normalized,
         ):
@@ -577,14 +633,14 @@ class Application:
             if not re.search(r"\b(?:rapport|document|édition|publication)\b", surrounding):
                 return match.group("date")
         for match in re.finditer(
-            rf"\b(?:{legal_terms_fr})\b(?P<context>.{{0,80}}?)"
+            rf"\b(?:{legal_terms_fr})\b(?P<context>{clause}{{0,80}}?)"
             rf"\b(?:en|au)\s+(?P<date>{date_token})\b",
             normalized,
         ):
             if not re.search(r"\b(?:rapport|document|édition|publication)\b", match.group("context")):
                 return match.group("date")
         for match in re.finditer(
-            rf"(?:في|سنة|عام)\s*(?P<date>{date_token})\b(?P<context>.{{0,80}}?)"
+            rf"(?:في|سنة|عام)\s*(?P<date>{date_token})\b(?P<context>{clause}{{0,80}}?)"
             rf"(?:{legal_terms_ar})",
             normalized,
         ):
@@ -592,7 +648,7 @@ class Application:
             if not re.search(r"(?:تقرير|وثيقة|نشرة|منشور)", surrounding):
                 return match.group("date")
         for match in re.finditer(
-            rf"(?:{legal_terms_ar})(?P<context>.{{0,80}}?)(?:في|سنة|عام)\s*"
+            rf"(?:{legal_terms_ar})(?P<context>{clause}{{0,80}}?)(?:في|سنة|عام)\s*"
             rf"(?P<date>{date_token})\b",
             normalized,
         ):
@@ -608,20 +664,26 @@ class Application:
         ))
         legal_terms_fr = r"article|règle|droit|loi|texte|version|procédure|disposition|jugement|arrêt"
         legal_terms_ar = r"المادة|القانون|القاعدة|النص|النسخة|الإجراء|الحكم|القرار"
-        applicability_token = cls._applicability_token(normalized, legal_terms_fr, legal_terms_ar)
+        legal_clauses = tuple(
+            clause
+            for clause in re.split(r"[;.!?؟\n]+", normalized)
+            if re.search(rf"\b(?:{legal_terms_fr})\b|(?:{legal_terms_ar})", clause)
+        )
+        intent = legal_clauses[-1] if legal_clauses else normalized
+        applicability_token = cls._applicability_token(intent, legal_terms_fr, legal_terms_ar)
         historical_cue = bool(re.search(
             r"\b(?:historique|anciens?|anciennes?|autrefois|auparavant|précédemment)\b"
             r"|à l['’]époque|en vigueur (?:en|au)|applicable (?:en|au)"
-            r"|\b(?:ال)?(?:تاريخي|تاريخية|قديم|قديمة)\b"
+            r"|\b(?:ال)?(?:تاريخي|تاريخية|قديم|قديمة|سابق|سابقة)\b"
             r"|\b(?:سابقا|سابقاً|آنذاك)\b|في ذلك الوقت",
-            normalized,
+            intent,
         ))
         legal_past = bool(re.search(
-            rf"\b(?:prévoyait|prévoyaient|était|étaient)\b.{{0,80}}\b(?:{legal_terms_fr})\b"
-            rf"|\b(?:{legal_terms_fr})\b.{{0,80}}\b(?:prévoyait|prévoyaient|était|étaient)\b"
-            rf"|\b(?:كان|كانت)\b.{{0,80}}\b(?:{legal_terms_ar})\b"
-            rf"|\b(?:{legal_terms_ar})\b.{{0,80}}\b(?:كان|كانت)\b",
-            normalized,
+            rf"\b(?:prévoyait|prévoyaient|était|étaient)\b[^;.!?؟\n]{{0,80}}\b(?:{legal_terms_fr})\b"
+            rf"|\b(?:{legal_terms_fr})\b[^;.!?؟\n]{{0,80}}\b(?:prévoyait|prévoyaient|était|étaient)\b"
+            rf"|\b(?:كان|كانت)\b[^;.!?؟\n]{{0,80}}\b(?:{legal_terms_ar})\b"
+            rf"|\b(?:{legal_terms_ar})\b[^;.!?؟\n]{{0,80}}\b(?:كان|كانت)\b",
+            intent,
         ))
         if not historical_cue and not legal_past and applicability_token is None:
             return TemporalRequest(False)

@@ -19,7 +19,7 @@ Track work in GitHub Issues for `dahoui-mohammed-amine/morocco-legal-rag`; use `
 
 ### Triage labels
 
-Use `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+See `docs/agents/triage-labels.md` for the repository's canonical labels.
 
 ### Domain docs
 
