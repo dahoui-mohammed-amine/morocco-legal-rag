@@ -160,7 +160,9 @@ class Application:
                 return False
             if evidence.evidence_class not in EVIDENCE_CLASSES:
                 return False
-            if not all((evidence.verified, evidence.title.strip(), evidence.passage.strip(),
+            if evidence.verified is not True:
+                return False
+            if not all((evidence.title.strip(), evidence.passage.strip(),
                         evidence.citation.strip(), evidence.source_date.strip())):
                 return False
             cls._parse_date(evidence.source_date)
@@ -314,14 +316,7 @@ class Application:
 
     def _conversation(self, conversation_id):
         identity = self._conversation_id(conversation_id)
-        return self._conversations.setdefault(identity, {"facts": {}, "answers": []})
-
-    def remember_fact(self, conversation_id, name, value):
-        self._conversation(conversation_id)["facts"][name] = value
-
-    def conversation_facts(self, conversation_id):
-        conversation = self._conversations.get(self._conversation_id(conversation_id))
-        return dict(conversation["facts"]) if conversation else {}
+        return self._conversations.setdefault(identity, {"answers": []})
 
     def conversation_answers(self, conversation_id):
         conversation = self._conversations.get(self._conversation_id(conversation_id))
@@ -526,11 +521,12 @@ class Application:
         return False
 
     def _warnings_for(self, citations):
-        cited_ids = {item.evidence_id for item in citations}
+        cited_ids = {item.evidence_id for item in citations if item.evidence_id}
         warnings = []
         for update in (*self.candidates(), *self.collection()):
             if (
                 self._valid(update)
+                and update.affects_evidence_id
                 and update.affects_evidence_id in cited_ids
                 and update.evidence_id not in cited_ids
             ):
@@ -558,7 +554,51 @@ class Application:
 
     @staticmethod
     def _normalized_text(text):
-        return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+        normalized = unicodedata.normalize("NFKC", text).casefold()
+        return " ".join(re.findall(r"\w+", normalized))
+
+    @staticmethod
+    def _applicability_token(normalized, legal_terms_fr, legal_terms_ar):
+        date_token = r"(?:19|20)\d{2}(?:-\d{2}-\d{2})?"
+        direct_patterns = (
+            rf"\b(?:applicable|en vigueur)\s+(?:en|au)\s+(?P<date>{date_token})\b",
+            rf"(?:ساري|نافذ|مطبق)\w*\s+(?:في|سنة|عام)\s*(?P<date>{date_token})\b",
+        )
+        for pattern in direct_patterns:
+            match = re.search(pattern, normalized)
+            if match:
+                return match.group("date")
+        for match in re.finditer(
+            rf"\b(?:en|au)\s+(?P<date>{date_token})\b(?P<context>.{{0,80}}?)"
+            rf"\b(?:{legal_terms_fr})\b",
+            normalized,
+        ):
+            surrounding = normalized[max(0, match.start() - 80):match.start()] + match.group("context")
+            if not re.search(r"\b(?:rapport|document|édition|publication)\b", surrounding):
+                return match.group("date")
+        for match in re.finditer(
+            rf"\b(?:{legal_terms_fr})\b(?P<context>.{{0,80}}?)"
+            rf"\b(?:en|au)\s+(?P<date>{date_token})\b",
+            normalized,
+        ):
+            if not re.search(r"\b(?:rapport|document|édition|publication)\b", match.group("context")):
+                return match.group("date")
+        for match in re.finditer(
+            rf"(?:في|سنة|عام)\s*(?P<date>{date_token})\b(?P<context>.{{0,80}}?)"
+            rf"(?:{legal_terms_ar})",
+            normalized,
+        ):
+            surrounding = normalized[max(0, match.start() - 80):match.start()] + match.group("context")
+            if not re.search(r"(?:تقرير|وثيقة|نشرة|منشور)", surrounding):
+                return match.group("date")
+        for match in re.finditer(
+            rf"(?:{legal_terms_ar})(?P<context>.{{0,80}}?)(?:في|سنة|عام)\s*"
+            rf"(?P<date>{date_token})\b",
+            normalized,
+        ):
+            if not re.search(r"(?:تقرير|وثيقة|نشرة|منشور)", match.group("context")):
+                return match.group("date")
+        return None
 
     @classmethod
     def _historical_request(cls, question):
@@ -566,6 +606,9 @@ class Application:
             "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
             "01234567890123456789",
         ))
+        legal_terms_fr = r"article|règle|droit|loi|texte|version|procédure|disposition|jugement|arrêt"
+        legal_terms_ar = r"المادة|القانون|القاعدة|النص|النسخة|الإجراء|الحكم|القرار"
+        applicability_token = cls._applicability_token(normalized, legal_terms_fr, legal_terms_ar)
         historical_cue = bool(re.search(
             r"\b(?:historique|anciens?|anciennes?|autrefois|auparavant|précédemment)\b"
             r"|à l['’]époque|en vigueur (?:en|au)|applicable (?:en|au)"
@@ -573,33 +616,20 @@ class Application:
             r"|\b(?:سابقا|سابقاً|آنذاك)\b|في ذلك الوقت",
             normalized,
         ))
-        legal_terms_fr = r"article|règle|droit|loi|texte|version|procédure|disposition|jugement|arrêt"
-        legal_terms_ar = r"المادة|القانون|القاعدة|النص|النسخة|الإجراء|الحكم|القرار"
         legal_past = bool(re.search(
-            rf"\b(?:prévoyait|prévoyaient)\b.{{0,80}}\b(?:{legal_terms_fr})\b"
-            rf"|\b(?:{legal_terms_fr})\b.{{0,80}}\b(?:prévoyait|prévoyaient)\b"
+            rf"\b(?:prévoyait|prévoyaient|était|étaient)\b.{{0,80}}\b(?:{legal_terms_fr})\b"
+            rf"|\b(?:{legal_terms_fr})\b.{{0,80}}\b(?:prévoyait|prévoyaient|était|étaient)\b"
             rf"|\b(?:كان|كانت)\b.{{0,80}}\b(?:{legal_terms_ar})\b"
             rf"|\b(?:{legal_terms_ar})\b.{{0,80}}\b(?:كان|كانت)\b",
             normalized,
         ))
-        legal_period = bool(re.search(
-            rf"\b(?:{legal_terms_fr})\b.{{0,80}}"
-            r"\b(?:en|au)\s+(?:19|20)\d{2}"
-            r"|\b(?:en|au)\s+(?:19|20)\d{2}.{0,80}"
-            rf"\b(?:{legal_terms_fr})\b"
-            rf"|\b(?:{legal_terms_ar})\b.{{0,80}}(?:سنة|عام|في)\s*(?:19|20)\d{{2}}"
-            rf"|(?:سنة|عام|في)\s*(?:19|20)\d{{2}}.{{0,80}}\b(?:{legal_terms_ar})\b",
-            normalized,
-        ))
-        if not historical_cue and not legal_past and not legal_period:
+        if not historical_cue and not legal_past and applicability_token is None:
             return TemporalRequest(False)
-        full_date = re.search(r"\b((?:19|20)\d{2}-\d{2}-\d{2})\b", normalized)
-        if full_date:
-            requested = cls._parse_date(full_date.group(1))
+        if applicability_token and len(applicability_token) > 4:
+            requested = cls._parse_date(applicability_token)
             return TemporalRequest(True, requested, requested)
-        year = re.search(r"\b((?:19|20)\d{2})\b", normalized)
-        if year:
-            requested_year = int(year.group(1))
+        if applicability_token:
+            requested_year = int(applicability_token)
             return TemporalRequest(True, date(requested_year, 1, 1), date(requested_year, 12, 31))
         return TemporalRequest(True)
 

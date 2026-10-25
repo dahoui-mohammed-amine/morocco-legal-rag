@@ -1,6 +1,7 @@
 import http.client
 from http.server import HTTPServer
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -103,6 +104,19 @@ class ApplicationTests(unittest.TestCase):
                 question,
                 conversation_id="a",
                 coverage_topic=f"  {question.upper()}  ",
+            )
+        for equivalent in (
+            "Quelle est la règle pour le litige nominatif de Mme Exemple?",
+            "Quelle est la règle pour le litige nominatif de Mme Exemple ?",
+        ):
+            with self.subTest(equivalent=equivalent), self.assertRaises(ValueError):
+                self.app.ask(question, conversation_id="a", coverage_topic=equivalent)
+        apostrophe_question = "Quelle règle s’applique à Mme Exemple ?"
+        with self.assertRaises(ValueError):
+            self.app.ask(
+                apostrophe_question,
+                conversation_id="a",
+                coverage_topic="Quelle règle s'applique à Mme Exemple?",
             )
         self.assertEqual(self.app.coverage_requests(), ())
 
@@ -254,6 +268,30 @@ class ApplicationTests(unittest.TestCase):
         ))
         answer = self.app.ask("Que prévoit le rapport 2024 ?", "a")
         self.assertEqual(answer.status, "supported")
+
+    def test_historical_intent_does_not_turn_a_report_year_into_an_applicability_period(self):
+        self.approve(synthetic_evidence(
+            source_url="https://www.cspj.ma/",
+            evidence_class="administrative-record",
+            topic="règle rapport",
+            match_term="règle rapport",
+            historical_from="2024-01-01",
+            historical_to="2024-12-31",
+        ))
+        for question in (
+            "Quelle était l’ancienne règle citée dans le rapport 2024 ?",
+            "Quelle était l’ancienne règle citée dans le rapport publié en 2024 ?",
+        ):
+            with self.subTest(question=question):
+                answer = self.app.ask(question, "a")
+                self.assertEqual(answer.status, "abstained")
+                self.assertEqual(answer.citations, ())
+
+    def test_undated_historical_tense_abstains_without_substituting_current_evidence(self):
+        self.approve(synthetic_evidence(topic="règle", match_term="règle"))
+        answer = self.app.ask("Quelle était la règle applicable ?", "a")
+        self.assertEqual(answer.status, "abstained")
+        self.assertEqual(answer.citations, ())
 
     def test_undated_french_and_arabic_historical_requests_abstain(self):
         self.approve(synthetic_evidence(
@@ -449,14 +487,6 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(approved_warning.warnings, warned.warnings)
         self.assertEqual(approved_warning.answer, original.answer)
 
-    def test_conversation_facts_are_isolated_and_not_persisted_as_a_profile(self):
-        self.app.remember_fact(" a ", "lieu", "Rabat")
-        self.assertEqual(self.app.conversation_facts("a"), {"lieu": "Rabat"})
-        self.assertEqual(self.app.conversation_facts(" a "), {"lieu": "Rabat"})
-        self.assertEqual(self.app.conversation_facts("b"), {})
-        reopened = Application(Path(self.temp.name) / "store.json")
-        self.assertEqual(reopened.conversation_facts("a"), {})
-
     def test_failed_atomic_replace_leaves_memory_and_store_unchanged(self):
         original = self.app.submit_candidate(synthetic_evidence(title="Original candidate"))
         with patch("src.application.os.replace", side_effect=OSError("synthetic disk failure")):
@@ -472,8 +502,24 @@ class ApplicationTests(unittest.TestCase):
 
     def test_unverified_and_incompatible_live_evidence_are_ignored(self):
         foreign = synthetic_evidence(source_url="https://example.invalid/")
-        self.app.set_live_provider(lambda question: [foreign])
+        string_false = synthetic_evidence(verified="false")
+        integer_true = synthetic_evidence(verified=1)
+        self.app.set_live_provider(lambda question: [foreign, string_false, integer_true])
         self.assertEqual(self.app.ask("Question on synthetic topic", "a").status, "abstained")
+
+    def test_empty_live_identity_does_not_link_unrelated_update_warnings(self):
+        self.approve(synthetic_evidence(
+            source_url="https://www.cspj.ma/",
+            evidence_class="administrative-record",
+            topic="unrelated record",
+            match_term="unrelated record",
+        ))
+        live = synthetic_evidence(topic="live topic", match_term="live topic")
+        self.app.set_live_provider(lambda question: [live])
+        answer = self.app.ask("Question on live topic", "a")
+        self.assertEqual(answer.status, "supported-live")
+        self.assertEqual(answer.warnings, ())
+        self.assertEqual(self.app.notifications("a"), ())
 
     def test_live_evidence_is_ephemeral(self):
         evidence = synthetic_evidence()
@@ -482,6 +528,22 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(answer.status, "supported-live")
         self.assertTrue(answer.citations)
         self.assertEqual(self.app.collection(), ())
+
+
+class PrivateStoreIgnoreTests(unittest.TestCase):
+    def test_default_private_store_and_atomic_temporary_files_are_git_ignored(self):
+        repository = Path(__file__).resolve().parents[1]
+        for path in (
+            "data/legal-store.json",
+            "data/.legal-store.json.synthetic.tmp",
+        ):
+            with self.subTest(path=path):
+                result = subprocess.run(
+                    ["git", "check-ignore", "--quiet", "--no-index", path],
+                    cwd=repository,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0)
 
 
 class WebMutationTests(unittest.TestCase):
