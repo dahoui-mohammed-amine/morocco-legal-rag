@@ -1,24 +1,32 @@
-# Morocco Legal RAG
+# Morocco Legal QA — private local first release
 
-A local workspace for organizing a future Morocco legal-source reference collection. This repository contains source material and planning documents only; it does not implement ingestion, scraping, retrieval, or a CMS integration.
+A localhost-only Arabic/French legal-evidence Q&A workspace for private first-user testing. This is not legal advice, a public service, or a completeness/currentness guarantee. It never fabricates answers: if no eligible verified passage can support a question, it abstains. The user may separately opt in to saving a reviewed, short coverage topic; exact unanswered questions are never saved automatically.
 
-## Source handling
+## Run
 
-`docs/sources/legal-source-catalog.html` is the supplied HTML catalog. It is an unreviewed source directory, not a validated database or legal authority. Preserve its source links, attribution and reuse caveats; verify jurisdiction, currency, provenance, licensing and legal reliability before relying on any entry. Do not execute embedded scripts or automatically fetch linked sites.
+Requires Python 3.10+; there are no third-party packages.
 
-`docs/roadmap/technical-plan-roadmap.html` is a local copy of the existing technical-plan roadmap. Its original artifact remains unchanged elsewhere.
+```sh
+python3 -m src.web
+```
 
-## Workspace map
+Open `http://127.0.0.1:8000`. The server binds only to loopback; do not expose or forward the port publicly. `LEGAL_STORE` optionally selects a local JSON persistence file (default `data/legal-store.json`, ignored by Git). `PORT` selects the local port.
 
-- `docs/sources/`: source catalogs, references and their provenance notes.
-- `docs/roadmap/`: project plans and architecture/roadmap documents.
-- `data/raw/`: local original datasets; ignored by Git.
-- `data/processed/`: reproducible or derived local datasets; ignored by Git.
-- `src/`: future project code; currently no application is implemented.
-- `tests/`: future automated tests.
-- `assets/`: project-owned images and static assets.
-- `exports/`: generated reports and exports; ignored by Git.
+### Evidence and retrieval
 
-## Current scope
+With no external retrieval configured, only manually reviewed/approved local evidence can support a response. An unsupported question receives an explicit abstention. There is no built-in LLM, broad crawling, automatic source fetch, or hardcoded legal answer. To connect a trusted retrieval gateway, set `LEGAL_RETRIEVAL_ENDPOINT` to its private HTTP POST endpoint. It receives `{"question":"..."}` and must return `{"evidence":[...]}` using the `Evidence` and claim fields in `src/application.py`. The app rejects results outside the exact frozen inventory, source-incompatible evidence classes, unbound translations, and claims without explicit subject and match metadata; it does not persist live results. Configure only a gateway that can substantiate those declarations; this does not make the app independently verify documents. Gateway connectivity, source extraction, rights, legal authority and model/retrieval accuracy have not been validated here.
 
-This is a local-only project on the internal Disque B APFS volume. It has no remote, deployment, automated download, or network-fetch behavior. Git tracking is limited to this workspace's documentation and source/planning files; private/local datasets and generated exports remain untracked.
+Source management accepts owner-entered passage metadata for one of the frozen 23 Official catalog URLs. The verification checkbox is an owner declaration, not a technical verification guarantee. Candidate submission does not add the document to the collection; explicit approval is required. A source listing permits consideration only, not proof of authenticity, authority, currency or reuse rights. The Library of Congress entry is treated only as a US research guide; its links are not authorized. Bills, judgments, datasets and other evidence classes remain distinct. Judgment evidence requires a court, case reference and decision date, which remain visible with the cited passage.
+
+Answers disclose source dates and any declared currentness as owner-declared and unverified. Potentially relevant reviewed update candidates can warn next to an answer without modifying its stored snapshot. Live passage lineage lookup and answer snapshots remain scoped to the active in-memory conversation; no cross-conversation archive or profile is used.
+
+All sample/synthetic material in tests is explicitly fictional and must not be used as Moroccan law.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q src tests
+```
+
+The app and test boundary are in `src/application.py`; the local browser interface is `src/web.py`. See `docs/agents/` for the approved tracker and domain conventions.
