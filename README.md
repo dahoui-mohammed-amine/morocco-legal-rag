@@ -1,6 +1,8 @@
-# Morocco Legal QA — private local first release
+# Moroccan Legal Evidence Search
 
-A localhost-only Arabic/French legal-evidence Q&A workspace for private first-user testing. This is not legal advice, a public service, or a completeness/currentness guarantee. It never fabricates answers: if no eligible verified passage can support a question, it abstains. The user may separately opt in to saving a reviewed, short coverage topic; exact unanswered questions are never saved automatically.
+Ask a question in Arabic or French. This local Python app checks reviewed legal passages against the date you ask about. It cites supporting text or tells you when the evidence is insufficient.
+
+**For private research only.** Coverage may be incomplete or outdated. This tool does not provide legal advice.
 
 ## Run
 
@@ -11,6 +13,9 @@ python3 -m src.web
 ```
 
 Open `http://127.0.0.1:8000`. The server binds only to loopback; do not expose or forward the port publicly. `LEGAL_STORE` optionally selects a local JSON persistence file (default `data/legal-store.json`, ignored by Git). `PORT` selects the local port.
+
+<details>
+<summary>Evidence, retrieval and development</summary>
 
 ### Evidence and retrieval
 
@@ -30,3 +35,5 @@ python3 -m compileall -q src tests
 ```
 
 The app and test boundary are in `src/application.py`; the local browser interface is `src/web.py`. See `docs/agents/` for the approved tracker and domain conventions.
+
+</details>
