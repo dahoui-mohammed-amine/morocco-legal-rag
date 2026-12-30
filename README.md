@@ -27,6 +27,30 @@ Answers disclose source dates and any declared currentness as owner-declared and
 
 All sample/synthetic material in tests is explicitly fictional and must not be used as Moroccan law.
 
+## Stage one reference PDF for review
+
+Put a locally obtained PDF and its JSON manifest in the Git-ignored `data/raw/` directory. Use this example as a template only; it does not identify a real document or grant permission:
+
+```json
+{
+  "source_url": "https://www.sgg.gov.ma/",
+  "document_url": "https://www.sgg.gov.ma/example/replace-me.pdf",
+  "title": "Replace with the document's original title",
+  "publication_date": "2025-01-15",
+  "document_id": "Replace with the official identifier or version",
+  "permission_status": "confirmed",
+  "permission_basis": "Replace with the applicable reuse terms or recorded authorization"
+}
+```
+
+Only declare `confirmed` after checking permission for your intended use. `source_url` must match a Moroccan institutional entry in the frozen catalog; `document_url` must be an HTTPS locator on that catalog host. Off-host documents are out of scope for this first slice.
+
+```sh
+python3 -m src.reference_intake data/raw/manifest.json data/raw/document.pdf
+```
+
+The command prints the path to a `pending_review` JSON record under `data/processed/reference-review/`, also ignored by Git. The record contains the manifest and a SHA-256 fingerprint of the local PDF. Keep the original PDF for the next step: intake does not copy it, fetch URLs, verify authenticity or reuse rights, parse pages, or add anything to search.
+
 ## Development
 
 ```sh
